@@ -152,6 +152,13 @@ button.chip.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
 @media (max-width:1100px){.g3d-layout{grid-template-columns:1fr}.g3d-main{order:-1}.g3d-filters{position:static;max-height:none}}
 @media (max-width:900px){.g3d-stage{height:62vh;min-height:380px}.g3d-hint{display:none}.g3d-legend{max-width:96%}}
 
+/* ---------- toasts ---------- */
+#toasts{position:fixed;right:18px;bottom:18px;z-index:200;display:flex;flex-direction:column;gap:8px;max-width:min(420px,calc(100vw - 36px))}
+.toast{padding:11px 14px;border:1px solid var(--bd2);border-radius:var(--r-sm);background:var(--bg);color:var(--fg);box-shadow:0 8px 28px rgba(0,0,0,.45);cursor:pointer;animation:rise .2s var(--ease);font-size:13.5px}
+.toast.bad{border-color:var(--danger);color:var(--danger)}
+body.light .toast{box-shadow:0 8px 24px rgba(0,0,0,.18)}
+@media (max-width:480px){#toasts{left:12px;right:12px;bottom:12px;max-width:none}}
+
 /* ---------- auth pages ---------- */
 .login{width:min(400px,100% - 32px);margin:10vh auto;padding:30px;border:1px solid var(--bd);border-radius:18px;animation:rise .35s var(--ease)}
 .login .logo{margin:0 auto 14px;width:44px;height:44px;border-radius:14px;font-size:20px}
@@ -174,6 +181,20 @@ button.chip.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
   .stat b{font-size:26px}
   .row>button{flex:1 1 auto}
   .login{margin:6vh auto;padding:22px}
+}
+@media (max-width:640px){
+  /* tables become stacked rows: no hidden action column, no sideways scrolling */
+  table{min-width:0}
+  thead{display:none}
+  table,tbody,tr,td{display:block;width:100%}
+  tr{padding:10px 0;border-bottom:1px solid var(--bd)}
+  tbody tr:last-child{border-bottom:0}
+  tbody tr:hover{background:transparent}
+  td{border:0;padding:3px 0;display:flex;gap:12px;justify-content:space-between;align-items:flex-start;text-align:right;word-break:break-word}
+  td::before{content:attr(data-label);color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;flex:none;min-width:84px;text-align:left;padding-top:2px}
+  td[data-label=""]{justify-content:flex-start}
+  td[data-label=""]::before{display:none}
+  td:empty{display:none}
 }
 @media (max-width:480px){
   .grid{grid-template-columns:1fr}

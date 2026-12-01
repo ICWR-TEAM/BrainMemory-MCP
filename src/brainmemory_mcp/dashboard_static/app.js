@@ -77,14 +77,24 @@
   }
   function toggleTheme() { const l = document.body.classList.toggle("light"); localStorage.setItem("bm_theme", l ? "light" : "dark"); }
   async function logout() { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }); S.token = null; S.user = null; go("/login"); }
-  const msg = (el, text, bad) => el.replaceChildren($("div", { class: bad ? "err" : "ok" }, text));
+  function toast(text, bad) {
+    if (!text) return;
+    let box = document.getElementById("toasts");
+    if (!box) { box = $("div", { id: "toasts", "aria-live": "polite" }); document.body.append(box); }
+    const t = $("div", { class: "toast" + (bad ? " bad" : ""), role: bad ? "alert" : "status", onclick: () => t.remove() }, text);
+    box.append(t); setTimeout(() => t.remove(), bad ? 8000 : 4500);
+  }
+  // Feedback goes to a toast (always in the same place) unless the target is an inline auth-form slot.
+  const msg = (el, text, bad) => { if (el && el.classList && el.classList.contains("inline")) el.replaceChildren(text ? $("div", { class: bad ? "err" : "ok" }, text) : ""); else toast(text, bad); };
+  const refreshChip = () => { const b = document.querySelector(".who b"); if (b) b.textContent = S.user.display_name || S.user.username; const a = document.querySelector(".avatar"); if (a) a.textContent = (S.user.username || "?").slice(0, 1); };
+  let newToken = null;
   const fmt = (t) => (t ? new Date(typeof t === "number" ? t * 1000 : t).toLocaleString() : "-");
   function field(label, input) { return [$("label", {}, label), input]; }
   async function guard(out, fn) { try { await fn(); } catch (e) { msg(out, e.message, true); } }
 
   // ---- pages ----
   async function login() {
-    const out = $("div"); const u = $("input", { autocomplete: "username" }); const p = $("input", { type: "password", autocomplete: "current-password" });
+    const out = $("div", { class: "inline" }); const u = $("input", { autocomplete: "username" }); const p = $("input", { type: "password", autocomplete: "current-password" });
     async function submit() {
       await guard(out, async () => {
         const d = await api("/auth/login", { method: "POST", body: { username: u.value, password: p.value } });
@@ -103,10 +113,11 @@
       $("div", { style: "margin-top:14px" }, $("button", { onclick: submit }, "Sign in")), out,
       S.cfg.register_enabled ? $("p", { class: "mut" }, "No account? ", $("a", { href: "#/register" }, "Register")) : null));
     p.addEventListener("keydown", (e) => e.key === "Enter" && submit());
+    u.addEventListener("keydown", (e) => e.key === "Enter" && (p.value ? submit() : p.focus()));
   }
   function register() {
     if (!S.cfg.register_enabled) return go("/login");
-    const out = $("div"); const f = {}; for (const k of ["username", "password", "email", "display_name"]) f[k] = $("input", { type: k === "password" ? "password" : "text" });
+    const out = $("div", { class: "inline" }); const f = {}; for (const k of ["username", "password", "email", "display_name"]) f[k] = $("input", { type: k === "password" ? "password" : "text" });
     root.replaceChildren($("div", { class: "login" }, logo(), $("h2", {}, "Register"), field("Username", f.username), field("Display name", f.display_name), field("Email", f.email), field("Password", f.password),
       $("div", { style: "margin-top:14px" }, $("button", { onclick: () => guard(out, async () => {
         await api("/auth/register", { method: "POST", body: Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.value])) }); msg(out, "Account created. You can sign in now.");
@@ -120,7 +131,7 @@
       d.recent_activity ? $("div", { class: "card" }, $("h3", {}, "Recent activity"), table(["When", "Who", "Action", "Target"], d.recent_activity.map((a) => [fmt(a.at), a.actor, a.action, a.target]))) : null]);
   }
   function table(head, rows) {
-    return $("table", {}, $("thead", {}, $("tr", {}, head.map((x) => $("th", {}, x)))), $("tbody", {}, rows.map((r) => $("tr", {}, r.map((c) => $("td", {}, c))))));
+    return $("table", {}, $("thead", {}, $("tr", {}, head.map((x) => $("th", {}, x)))), $("tbody", {}, rows.map((r) => $("tr", {}, r.map((c, i) => $("td", { "data-label": head[i] || "" }, c))))));
   }
 
   async function memoryList() {
@@ -159,7 +170,7 @@
       $("div", { class: "card" }, $("h3", {}, "Links"), [...d.links.outgoing.map((l) => ["→", l.target_id, l]), ...d.links.incoming.map((l) => ["←", l.source_id, l])].map(([a, id, l]) => $("div", { class: "row" }, a, $("code", {}, l.relation), $("a", { href: "#/memory/" + sid, onclick: (e) => { e.preventDefault(); detail(sid, id, body); } }, id.slice(0, 8)),
         $("button", { class: "danger sm", onclick: () => guard(out, async () => { await api("/spaces/" + sid + "/links", { method: "DELETE", body: { source_id: l.source_id, target_id: l.target_id, relation: l.relation } }); reload(); }) }, "×"))),
         $("div", { class: "row" }, target, rel, $("button", { onclick: () => guard(out, async () => { await api("/spaces/" + sid + "/links", { method: "POST", body: { source_id: mid, target_id: target.value.trim(), relation: rel.value.trim() || "related_to" } }); reload(); }) }, "Link"))),
-      $("div", { class: "card" }, $("h3", {}, "History"), table(["When", "Change"], (d.history || []).map((x) => [fmt(x.changed_at || x.created_at), x.change || ""]))));
+      $("div", { class: "card" }, $("h3", {}, "History"), table(["Version", "When", "Change", "Content then"], (d.history || []).map((x) => ["v" + x.version, fmt(x.changed_at || x.created_at), x.change || "", ((x.memory && x.memory.content) || "").slice(0, 90)]))));
   }
   function killGraph() { if (S.g3d) { S.g3d.destroy(); S.g3d = null; } }
   async function graph(sid, body) {
@@ -247,12 +258,12 @@
   }
   async function trash(sid, body) {
     const d = await api("/spaces/" + sid + "/trash"); const out = $("div");
-    body.replaceChildren($("div", { class: "card" }, table(["Memory", "Deleted", ""], d.trash.map((t) => [(t.content || "").slice(0, 120), fmt(t.deleted_at), $("button", { class: "ghost sm", onclick: () => guard(out, async () => { await api("/spaces/" + sid + "/trash/" + (t.memory_id || t.id) + "/restore", { method: "POST" }); trash(sid, body); }) }, "Restore")])), out));
+    body.replaceChildren($("div", { class: "card" }, table(["Memory", "Deleted", ""], d.trash.map((t) => [((t.memory && t.memory.content) || t.content || "").slice(0, 120), fmt(t.deleted_at), $("button", { class: "ghost sm", onclick: () => guard(out, async () => { await api("/spaces/" + sid + "/trash/" + (t.memory_id || t.id) + "/restore", { method: "POST" }); toast("Memory restored"); trash(sid, body); }) }, "Restore")])), out));
   }
   async function members(sid, info, owner, body) {
     const out = $("div"); const u = $("input", { placeholder: "Username to add" });
-    body.replaceChildren($("div", { class: "card" }, table(["User", "Role", ""], info.members.map((m) => [m.username, m.role, owner && m.role !== "owner" ? $("button", { class: "danger sm", onclick: () => guard(out, async () => { await api("/spaces/" + sid + "/members/" + m.id, { method: "DELETE" }); memoryPage(sid, "members"); }) }, "Remove") : ""])),
-      owner ? $("div", { class: "row" }, u, $("button", { onclick: () => guard(out, async () => { await api("/spaces/" + sid + "/members", { method: "POST", body: { username: u.value } }); memoryPage(sid, "members"); }) }, "Add member")) : $("p", { class: "mut" }, "Members can edit memory content but not the memory settings."), out));
+    body.replaceChildren($("div", { class: "card" }, table(["User", "Role", ""], info.members.map((m) => [m.username, m.role, owner && m.role !== "owner" ? $("button", { class: "danger sm", onclick: () => guard(out, async () => { await api("/spaces/" + sid + "/members/" + m.id, { method: "DELETE" }); toast("Member removed"); memoryPage(sid, "members"); }) }, "Remove") : ""])),
+      owner ? $("div", { class: "row" }, u, $("button", { onclick: () => guard(out, async () => { await api("/spaces/" + sid + "/members", { method: "POST", body: { username: u.value } }); toast("Member added"); memoryPage(sid, "members"); }) }, "Add member")) : $("p", { class: "mut" }, "Members can edit memory content but not the memory settings."), out));
   }
   function settings(sid, sp, body) {
     const out = $("div"); const n = $("input", { value: sp.name }); const d = $("input", { value: sp.description });
@@ -265,14 +276,15 @@
     if (tid) { const t = tokens.find((x) => x.id === tid); if (!t) return go("/access"); return tokenDetail(t, spaces); }
     const name = $("input", { placeholder: "Token name" }); const days = $("input", { type: "number", placeholder: "Expires in days (0 = never)", value: 90 }); const picks = {};
     const checks = spaces.map((s) => { const c = $("input", { type: "checkbox", style: "width:auto" }); const a = $("select", { style: "width:auto" }, $("option", { value: "read" }, "read"), $("option", { value: "write" }, "write")); picks[s.id] = [c, a]; return $("div", { class: "row" }, c, s.name, a); });
-    const result = $("div");
-    shell("/access", "Access", [$("div", { class: "card" }, $("h3", {}, "Create API token"), $("div", { class: "row" }, name, days), $("p", { class: "mut" }, "Memory spaces this token may use:"), checks,
+    const tokenCard = newToken ? $("div", { class: "card" }, $("b", {}, "Copy this token now - it is shown only once (" + newToken.name + "):"), $("pre", {}, newToken.token),
+      $("div", { class: "row" }, $("button", { onclick: async () => { try { await navigator.clipboard.writeText(newToken.token); toast("Token copied"); } catch (_) { toast("Select the token text and copy it manually", true); } } }, "Copy"), $("button", { class: "ghost", onclick: () => { newToken = null; access(); } }, "I have saved it"))) : null;
+    shell("/access", "Access", [tokenCard, $("div", { class: "card" }, $("h3", {}, "Create API token"), $("div", { class: "row" }, name, days), $("p", { class: "mut" }, "Memory spaces this token may use:"), checks,
       $("div", { style: "margin-top:10px" }, $("button", { onclick: () => guard(out, async () => {
         const sel = Object.entries(picks).filter(([, [c]]) => c.checked).map(([id, [, a]]) => ({ space_id: id, access: a.value }));
         const r = await api("/tokens", { method: "POST", body: { name: name.value, expires_days: +days.value, spaces: sel } });
-        result.replaceChildren($("div", { class: "card" }, $("b", {}, "Copy this token now - it is shown only once:"), $("pre", {}, r.token)));
-        msg(out, "Token created"); access();
-      }) }, "Create token")), out, result),
+        newToken = { name: r.info.name, token: r.token };
+        toast("Token created"); access();
+      }) }, "Create token")), out),
       $("div", { class: "card" }, $("h3", {}, "How to connect"), $("p", { class: "mut" }, "Point your MCP client at the SSE endpoint and send the token as a Bearer header:"), $("pre", {}, location.origin + "/sse\nAuthorization: Bearer <token>")),
       $("div", { class: "card" }, $("h3", {}, "Your tokens"), table(["Name", "Prefix", "Memories", "Expires", "Last used", "Status"], tokens.map((t) => [$("a", { href: "#/access/" + t.id }, t.name), t.prefix + "…", t.spaces.map((x) => x.name + " (" + x.access + ")").join(", "), fmt(t.expires_at), fmt(t.last_used), t.revoked ? "revoked" : "active"]))),
       $("div", { class: "card" }, $("h3", {}, "Shared with me"), shared.length ? table(["Memory", "Owner", "Role"], shared.map((s) => [$("a", { href: "#/memory/" + s.id }, s.name), s.owner, s.role])) : $("span", { class: "mut" }, "Nothing shared with you yet."))]);
@@ -298,8 +310,8 @@
       }
     } else tf.replaceChildren($("span", { class: "mut" }, S.cfg.twofa_enabled ? "" : "Two-factor authentication is disabled by the administrator."));
     shell("/profile", "Profile", [u.must_change_password ? $("div", { class: "err" }, "You must change your password before continuing.") : null,
-      $("div", { class: "card" }, field("Username", un), field("Display name", dn), field("Email", em), $("div", { style: "margin-top:10px" }, $("button", { onclick: () => guard(out, async () => { const r = await api("/profile", { method: "PATCH", body: { username: un.value, display_name: dn.value, email: em.value } }); S.user = r.user; msg(out, "Saved"); }) }, "Save profile")), out),
-      $("div", { class: "card" }, $("h3", {}, "Change password"), field("Current password", cur), field("New password (8+ chars, uppercase, digit)", nw), $("div", { style: "margin-top:10px" }, $("button", { onclick: () => guard(out, async () => { const r = await api("/auth/change-password", { method: "POST", body: { current_password: cur.value, new_password: nw.value } }); S.token = r.access_token; S.user = r.user; msg(out, "Password changed"); setTimeout(() => go("/"), 600); }) }, "Change password"))),
+      $("div", { class: "card" }, field("Username", un), field("Display name", dn), field("Email", em), $("div", { style: "margin-top:10px" }, $("button", { onclick: () => guard(out, async () => { const r = await api("/profile", { method: "PATCH", body: { username: un.value, display_name: dn.value, email: em.value } }); S.user = r.user; refreshChip(); msg(out, "Profile saved"); }) }, "Save profile")), out),
+      $("div", { class: "card" }, $("h3", {}, "Change password"), field("Current password", cur), field("New password (8+ chars, uppercase, digit)", nw), $("div", { style: "margin-top:10px" }, $("button", { onclick: () => guard(out, async () => { const r = await api("/auth/change-password", { method: "POST", body: { current_password: cur.value, new_password: nw.value } }); S.token = r.access_token; S.user = r.user; cur.value = ""; nw.value = ""; refreshChip(); msg(out, "Password changed"); setTimeout(() => go("/"), 600); }) }, "Change password"))),
       $("div", { class: "card" }, $("h3", {}, "Two-factor authentication"), tf, out2),
       $("div", { class: "card" }, $("h3", {}, "Active sessions"), table(["Device", "IP", "Since", ""], sessions.map((s) => [s.user_agent.slice(0, 50), s.ip, fmt(s.created_at), $("button", { class: "danger sm", onclick: async () => { await api("/auth/sessions/" + s.id, { method: "DELETE" }); profile(); } }, "Revoke")])), $("button", { class: "ghost", onclick: async () => { await api("/auth/logout-all", { method: "POST" }); logout(); } }, "Log out everywhere"))]);
   }
@@ -355,6 +367,7 @@
   // ---- router ----
   async function router() {
     killGraph();
+    if (!(location.hash.slice(1) || "/").startsWith("/access")) newToken = null;
     const path = (location.hash.slice(1) || "/").split("?")[0]; const seg = path.split("/").filter(Boolean);
     if (path === "/login") return login();
     if (path === "/register") return register();
