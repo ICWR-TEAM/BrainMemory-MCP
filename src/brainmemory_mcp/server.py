@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -1308,6 +1310,13 @@ def run(
     resolved_dir = data_dir or str(default_data_dir())
     db: AppDB = server.app_db  # type: ignore[attr-defined]
 
+    # Apply the configured log level before anything starts logging.
+    level_name = (db.system.get("log_level") or "info").strip().lower()
+    if level_name not in {"critical", "error", "warning", "info", "debug", "notset"}:
+        level_name = "info"
+    logging.getLogger().setLevel(getattr(logging, level_name.upper(), logging.INFO))
+    logging.getLogger("uvicorn").setLevel(getattr(logging, level_name.upper(), logging.INFO))
+
     if web:
         import uvicorn
 
@@ -1330,7 +1339,11 @@ def run(
             app = build_web_app(server)
         else:
             app = TokenAuthMiddleware(server.sse_app(), db)
-        uvicorn.run(app, host=host, port=port, log_level="info")
+        uvicorn.run(
+            app, host=host, port=port, log_level=level_name,
+            proxy_headers=True,
+            forwarded_allow_ips=os.environ.get("BRAINMEMORY_TRUSTED_PROXIES", "127.0.0.1,::1"),
+        )
     else:
         # stdio mode: stdout is reserved for the MCP protocol, so log to stderr.
         current_principal.set(LOCAL)

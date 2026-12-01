@@ -31,3 +31,6 @@ data/
 .env
 data-postgres/
 data-mysql/
+
+# Agent scratch workspaces
+.agents/

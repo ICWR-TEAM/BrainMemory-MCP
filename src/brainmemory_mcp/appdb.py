@@ -36,6 +36,8 @@ SYSTEM_DEFAULTS: dict[str, str] = {
     "log_level": "info",
     "token_default_days": "90",
     "cors_origins": "",
+    "allow_token_reveal": "true",
+    "export_max_mb": "100",
     "jwt_secret": "",
 }
 SYSTEM_SECRETS = {"db_password", "jwt_secret"}
@@ -165,12 +167,59 @@ ALTER TABLE site_settings RENAME COLUMN "key" TO skey;
 ALTER TABLE site_settings RENAME COLUMN "value" TO svalue;
 """,
     ),
+    (
+        3,
+        "api_token_reveal",
+        """
+ALTER TABLE api_tokens ADD COLUMN token_enc TEXT NOT NULL DEFAULT '';
+ALTER TABLE api_tokens ADD COLUMN token_last4 TEXT NOT NULL DEFAULT '';
+ALTER TABLE api_tokens ADD COLUMN regenerated_at TEXT;
+""",
+    ),
 ]
+
+# Same three columns for PostgreSQL/MySQL. MySQL forbids a DEFAULT on TEXT, so
+# the server engines use VARCHAR(2048) (an encrypted API token is ~90 chars).
+_TOKEN_REVEAL_COLS = (
+    ("token_enc", "VARCHAR(2048) NOT NULL DEFAULT ''"),
+    ("token_last4", "VARCHAR(2048) NOT NULL DEFAULT ''"),
+    ("regenerated_at", "VARCHAR(40)"),
+)
+
+def _token_reveal_sql(engine: str) -> str:
+    """Migration 3 for PostgreSQL/MySQL: add the reveal columns when missing.
+
+    ``server_ddl()`` already creates them on a brand-new database, so this has
+    to be idempotent: PostgreSQL supports ``ADD COLUMN IF NOT EXISTS``; MySQL
+    has no such syntax, so each column is guarded through ``information_schema``
+    and applied with a prepared statement.
+    """
+    if engine == "postgresql":
+        return "".join(
+            f"ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS {name} {decl};\n"
+            for name, decl in _TOKEN_REVEAL_COLS
+        )
+    out: list[str] = []
+    for name, decl in _TOKEN_REVEAL_COLS:
+        alter = f"ALTER TABLE api_tokens ADD COLUMN {name} {decl}".replace("'", "''")
+        out.append(
+            f"SET @bm_ddl = (SELECT IF(COUNT(*)=0, '{alter}', 'SELECT 1') "
+            "FROM information_schema.columns WHERE table_schema=DATABASE() "
+            f"AND table_name='api_tokens' AND column_name='{name}');\n"
+            "PREPARE bm_stmt FROM @bm_ddl;\n"
+            "EXECUTE bm_stmt;\n"
+            "DEALLOCATE PREPARE bm_stmt;\n"
+        )
+    return "".join(out)
 
 
 def server_migrations(engine: str) -> list[tuple[int, str, str]]:
-    """PostgreSQL/MySQL: one full-schema migration (+ no-op to align with SQLite v2)."""
-    return [(1, "initial", server_ddl(engine)), (2, "site_settings_skey_svalue", "SELECT 1;\n")]
+    """PostgreSQL/MySQL: one full-schema migration (+ no-ops to align with SQLite v2/v3)."""
+    return [
+        (1, "initial", server_ddl(engine)),
+        (2, "site_settings_skey_svalue", "SELECT 1;\n"),
+        (3, "api_token_reveal", _token_reveal_sql(engine)),
+    ]
 
 
 _SYSTEM_MIGRATIONS: list[tuple[int, str, str]] = [
@@ -313,7 +362,7 @@ class AppDB:
             backend = self.make_backend()
             backend.query("SELECT 1")
             return backend
-        except Exception as exc:  # unreachable DB must never lock the admin out
+        except Exception as exc:  # noqa: BLE001 - a bad DB must not lock the admin out
             import sys
 
             self.fallback_reason = f"{type(exc).__name__}: {exc}"

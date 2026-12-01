@@ -126,7 +126,7 @@ def test_users_tokens_audit_sessions_pagination(env):
         r = c.post("/api/tokens", json={"name": f"tok-{n}", "expires_days": 0,
                                         "spaces": [{"space_id": sid, "access": "read"}]}, headers=h)
         ids.append(r.json()["info"]["id"])
-    c.delete(f"/api/tokens/{ids[0]}", headers=h)
+    c.post(f"/api/tokens/{ids[0]}/revoke", headers=h)
     c.post("/api/tokens", json={"name": "short", "expires_days": 1, "spaces": [{"space_id": sid, "access": "read"}]},
            headers=h)
     db.execute("UPDATE api_tokens SET expires_at=? WHERE name='short'", (time.time() - 5,))

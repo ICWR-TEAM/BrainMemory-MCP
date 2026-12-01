@@ -242,3 +242,65 @@ input[type=file]{padding:7px}
   .pager{justify-content:center}
   .pick{flex-wrap:wrap}
 }
+
+/* ---------- links used as buttons ---------- */
+.btn{display:inline-block;text-decoration:none;font-weight:550;text-align:center}
+a.btn.ghost{background:transparent;color:var(--fg);border-color:var(--bd2)}
+a.btn.ghost:hover{background:var(--hover);border-color:var(--fg)}
+a.btn.sm{padding:4px 10px;font-size:12px;border-radius:7px}
+
+/* ---------- modals (replaces prompt()/confirm()) ---------- */
+.modal-back{position:fixed;inset:0;z-index:300;display:grid;place-items:center;padding:18px;
+  background:rgba(0,0,0,.62)}
+body.light .modal-back{background:rgba(0,0,0,.4)}
+.modal{width:min(460px,100%);max-height:calc(100vh - 36px);overflow-y:auto;background:var(--bg);color:var(--fg);
+  border:1px solid var(--bd2);border-radius:var(--r);padding:20px;box-shadow:0 24px 60px rgba(0,0,0,.55);animation:pop .16s var(--ease)}
+@keyframes pop{from{transform:scale(.98)}to{transform:none}}
+body.light .modal{box-shadow:0 24px 60px rgba(0,0,0,.2)}
+.modal h3{margin-bottom:10px}
+.modal .modal-msg{margin:0 0 4px;font-size:13.5px;line-height:1.55}
+.modal .fld:last-of-type{margin-bottom:4px}
+.modal-actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:18px}
+.modal-actions button{min-width:96px}
+@media (max-width:480px){
+  .modal{padding:16px}
+  .modal-actions{flex-direction:column-reverse}
+  .modal-actions button{width:100%}
+}
+
+/* ---------- token reveal, snippets, fact list ---------- */
+.reveal:empty{display:none}
+.reveal>pre{margin:10px 0 0}
+pre.tok{font-size:13px;letter-spacing:.02em}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px 16px;margin-bottom:14px}
+.facts>div{display:flex;flex-direction:column;gap:3px;min-width:0;font-size:13px;word-break:break-word;align-items:flex-start}
+.facts>div>span:first-child{font-size:11.5px;text-transform:uppercase;letter-spacing:.06em}
+.snips{display:flex;flex-direction:column;gap:12px;margin-top:10px}
+.snip-row{min-width:0}
+.snip-head{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:6px;font-size:12.5px}
+.snip-head b{font-weight:550}
+pre.snip{margin:0;max-height:260px;font-size:12px}
+
+/* checkbox used as a toggle inside a labelled field (System Settings) */
+.fld>.chk{margin:2px 0 0}
+.reveal-wrap{display:flex;flex-direction:column;gap:8px;min-width:0}
+
+/* ---------- memory link rows + memory picker ---------- */
+.link-row{align-items:flex-start;padding:6px 0;border-bottom:1px solid var(--bd);margin-bottom:0 !important}
+.link-row:last-of-type{border-bottom:0}
+.link-row .dir{color:var(--mut);flex:none}
+.link-row .link-txt{flex:1 1 200px;min-width:0;word-break:break-word}
+.mpick-list{display:flex;flex-direction:column;gap:4px;margin:8px 0}
+button.mpick{display:flex;gap:10px;align-items:baseline;justify-content:space-between;width:100%;text-align:left;
+  background:transparent;color:var(--fg);border:1px solid var(--bd);border-radius:var(--r-sm);padding:8px 10px;font-weight:400;font-size:13px}
+button.mpick:hover{background:var(--hover);border-color:var(--bd2);opacity:1}
+button.mpick.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+button.mpick.on .mpick-meta{color:inherit;opacity:.7}
+.mpick-txt{flex:1 1 auto;min-width:0;word-break:break-word}
+.mpick-meta{flex:none;font-size:11.5px}
+.mpick-chosen{margin-top:6px;font-size:12.5px}
+@media (max-width:640px){
+  .facts{grid-template-columns:1fr 1fr}
+  button.mpick{flex-direction:column;align-items:flex-start;gap:2px}
+  .mpick-meta{font-size:11px}
+}

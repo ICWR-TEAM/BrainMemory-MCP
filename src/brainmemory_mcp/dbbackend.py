@@ -316,7 +316,10 @@ CREATE TABLE IF NOT EXISTS api_tokens (
   expires_at {real},
   last_used VARCHAR(40),
   revoked INT NOT NULL DEFAULT 0,
-  created_at VARCHAR(40) NOT NULL
+  created_at VARCHAR(40) NOT NULL,
+  token_enc VARCHAR(2048) NOT NULL DEFAULT '',
+  token_last4 VARCHAR(2048) NOT NULL DEFAULT '',
+  regenerated_at VARCHAR(40)
 );
 CREATE TABLE IF NOT EXISTS token_spaces (
   token_id VARCHAR(64) NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,

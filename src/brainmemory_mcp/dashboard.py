@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 import smtplib
 import ssl
@@ -32,6 +33,8 @@ from .appdb import (
 )
 from .auth import (
     RateLimiter,
+    decrypt_secret,
+    encrypt_secret,
     hash_password,
     jwt_decode,
     jwt_encode,
@@ -49,6 +52,13 @@ STATIC_DIR = Path(__file__).parent / "dashboard_static"
 COOKIE = "bm_refresh"
 OTP_TTL = 600
 SUPPORTED_ENGINES = {"sqlite", "postgresql", "mysql"}
+# Login lockout is per (IP, username): N failures close the door for W seconds.
+LOCK_FAILURES = 5
+LOCK_WINDOW = 300
+# Revealing / regenerating a token is a sensitive action: rate-limit it per token.
+REVEAL_LIMIT = 10
+REVEAL_WINDOW = 600
+LOG_LEVELS = {"critical", "error", "warning", "info", "debug", "notset"}
 
 
 class ApiError(Exception):
@@ -240,7 +250,9 @@ class Dashboard:
 
 
 def _json(data: Any, status: int = 200) -> JSONResponse:
-    return JSONResponse(data, status_code=status)
+    resp = JSONResponse(data, status_code=status)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 Handler = Callable[[Dashboard, Request, dict[str, Any] | None, dict[str, Any]], Awaitable[Response]]
@@ -257,8 +269,70 @@ def route(
 
     return deco
 
+class LiveCORSMiddleware:
+    """CORS driven by the ``cors_origins`` system setting, read on every request.
 
-def build_app(db: AppDB, spaces: SpaceManager) -> Starlette:
+    Because the allowed list is looked up live, an admin can add or remove an
+    origin in the dashboard and it applies to the very next request (no restart).
+    A configured ``*`` allows any origin.
+    """
+
+    def __init__(self, app: Any, db: AppDB) -> None:
+        self.app = app
+        self.db = db
+
+    def _allowed(self) -> set[str]:
+        raw = self.db.system.get("cors_origins") or ""
+        return {o.strip().rstrip("/") for o in raw.split(",") if o.strip()}
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        origin = (headers.get("origin") or "").rstrip("/")
+        allowed = self._allowed()
+        if not origin or not ("*" in allowed or origin in allowed):
+            await self.app(scope, receive, send)
+            return
+        allow_origin = "*" if "*" in allowed else origin
+        if scope.get("method") == "OPTIONS":  # preflight: answer without hitting the router
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 204,
+                    "headers": [
+                        (b"access-control-allow-origin", allow_origin.encode()),
+                        (b"access-control-allow-methods", b"GET,POST,PUT,PATCH,DELETE,OPTIONS"),
+                        (
+                            b"access-control-allow-headers",
+                            headers.get("access-control-request-headers", "authorization,content-type").encode(),
+                        ),
+                        (b"access-control-max-age", b"600"),
+                        (b"vary", b"Origin"),
+                        (b"content-length", b"0"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        async def send_cors(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                message["headers"] = [
+                    *message["headers"],
+                    (b"access-control-allow-origin", allow_origin.encode()),
+                    (b"access-control-allow-credentials", b"true"),
+                    (b"vary", b"Origin"),
+                ]
+            await send(message)
+
+        await self.app(scope, receive, send_cors)
+
+
+def build_app(db: AppDB, spaces: SpaceManager) -> Any:
+    """The dashboard ASGI app (routes wrapped in the live CORS middleware)."""
     d = Dashboard(db, spaces)
     api = ApiRoutes(d)
     routes: list[Route] = []
@@ -328,7 +402,7 @@ def build_app(db: AppDB, spaces: SpaceManager) -> Starlette:
         Route("/dashboard/", static),
         Route("/dashboard/{path:path}", static),
     ]
-    return Starlette(routes=routes)
+    return LiveCORSMiddleware(Starlette(routes=routes), db)
 
 
 # =========================================================================== #
@@ -395,19 +469,21 @@ class ApiRoutes:
         ip = _ip(request)
         if not self.d.limiter.hit(f"login:{ip}", 30, 300):
             raise ApiError("too many login attempts", 429)
+        # Lockout is scoped to this (IP, username) pair, never to the account
+        # itself: a stranger cannot lock the superadmin out of the instance.
+        lock_key = f"lock:{ip}:{username.lower()}"
+        if not self.d.limiter.hit(lock_key, self.db.site_int("max_login_failures") or LOCK_FAILURES, LOCK_WINDOW):
+            raise ApiError("too many failed attempts from this address; try again later", 429)
         u = self.db.one("SELECT * FROM users WHERE username=? COLLATE NOCASE", (username,))
-        if u and u["locked_until"] > time.time():
-            raise ApiError("account temporarily locked; try again later", 429)
         if not u or not u["is_active"] or not verify_password(password, u["password_hash"]):
             if u:
-                fails = u["failed_logins"] + 1
-                locked = time.time() + 300 if fails >= self.db.site_int("max_login_failures") else 0
+                # failed_logins is kept for display only (no account-wide lock).
                 self.db.execute(
-                    "UPDATE users SET failed_logins=?, locked_until=? WHERE id=?",
-                    (0 if locked else fails, locked, u["id"]),
+                    "UPDATE users SET failed_logins=failed_logins+1 WHERE id=?", (u["id"],)
                 )
             self.db.audit(username, "login_failed", ip=ip)
             raise ApiError("invalid username or password", 401)
+        self.d.limiter.reset(lock_key)
         self.db.execute("UPDATE users SET failed_logins=0, locked_until=0 WHERE id=?", (u["id"],))
         if u["twofa_enabled"] and self.db.site_bool("twofa_enabled"):
             await asyncio.to_thread(self.d._create_code, u, "login", u["email"])
@@ -868,17 +944,33 @@ class ApiRoutes:
         if not mem:
             raise ApiError("memory not found", 404)
         links = store.links_of(mid)
+
+        def with_content(link: Any, other_id: str) -> dict[str, Any]:
+            item = link.to_dict()
+            other = store.get(other_id)
+            item["content"] = (other.content[:120] if other else "(deleted)")
+            return item
+
         return _json(
             {
                 "memory": mem.to_dict(),
                 "details": [x.to_dict() for x in store.list_details(mid)],
                 "links": {
-                    "outgoing": [x.to_dict() for x in links["outgoing"]],
-                    "incoming": [x.to_dict() for x in links["incoming"]],
+                    "outgoing": [with_content(x, x.target_id) for x in links["outgoing"]],
+                    "incoming": [with_content(x, x.source_id) for x in links["incoming"]],
                 },
                 "history": store.history_of(mid, limit=10),
             }
         )
+
+    @route("/spaces/{sid}/memories/{mid}/rollback", ["POST"])
+    async def rollback_memory(self, request, user, body):
+        mem = self._store(request, user).rollback(
+            request.path_params["mid"], str(body.get("version_id", ""))
+        )
+        if not mem:
+            raise ApiError("memory or version not found", 404)
+        return _json({"memory": mem.to_dict()})
 
     @route("/spaces/{sid}/memories/{mid}", ["PATCH"])
     async def update_memory(self, request, user, body):
@@ -950,6 +1042,33 @@ class ApiRoutes:
         if not self._store(request, user).restore(request.path_params["mid"]):
             raise ApiError("not in trash", 404)
         return _json({"status": "ok"})
+
+    @route("/spaces/{sid}/trash", ["DELETE"])
+    async def empty_trash(self, request, user, body):
+        """Permanently delete every trashed memory in this space."""
+        deleted = self._store(request, user).purge_trash()
+        return _json({"deleted": deleted})
+
+    @route("/spaces/{sid}/trash/purge", ["POST"])
+    async def purge_trash(self, request, user, body):
+        """Purge selected trash ids, or everything older than ``older_than_days``."""
+        ids = body.get("ids")
+        if ids is not None and not isinstance(ids, list):
+            raise ApiError("ids must be a list of memory ids")
+        older = body.get("older_than_days")
+        if older is not None:
+            try:
+                older = float(older)
+            except (TypeError, ValueError) as exc:
+                raise ApiError("older_than_days must be a number") from exc
+            if older < 0:
+                raise ApiError("older_than_days must not be negative")
+        if not ids and older is None:
+            raise ApiError("provide ids or older_than_days")
+        deleted = self._store(request, user).purge_trash(
+            memory_ids=[str(i) for i in (ids or [])], older_than_days=older
+        )
+        return _json({"deleted": deleted})
 
     @route("/spaces/{sid}/graph", ["GET"])
     async def graph(self, request, user, body):
@@ -1066,16 +1185,40 @@ class ApiRoutes:
         return _json(self._store(request, user).export_data())
 
     # -------------------------------------------------------------- tokens #
+    @staticmethod
+    def _base_url(request: Request) -> str:
+        """Public base URL (scheme + host) of this request, for client snippets."""
+        return f"{request.url.scheme}://{request.headers.get('host') or request.url.netloc}"
+
+    def _snippets(self, request: Request, plain: str) -> dict[str, str]:
+        """Copy-paste client configs that already carry the plaintext token."""
+        sse_url = self._base_url(request) + "/sse"
+        server = {"url": sse_url, "headers": {"Authorization": f"Bearer {plain}"}}
+        claude = {"mcpServers": {"brainmemory": server}}
+        cursor = {"mcpServers": {"brainmemory": server}}
+        return {
+            "sse_url": sse_url,
+            "claude_desktop": json.dumps(claude, indent=2),
+            "cursor": json.dumps(cursor, indent=2),
+        }
+
+    def _reveal_enabled(self) -> bool:
+        return self.db.system.get("allow_token_reveal").strip().lower() in {"1", "true", "yes", "on"}
+
     def _token_view(self, t: dict[str, Any]) -> dict[str, Any]:
         grants = self.db.query(
             "SELECT s.id space_id, s.name, ts.access FROM token_spaces ts "
             "JOIN spaces s ON s.id=ts.space_id WHERE ts.token_id=?",
             (t["id"],),
         )
+        enc = t["token_enc"] or ""  # old rows (pre v0.18.0) have no ciphertext
         return {
             "id": t["id"], "name": t["name"], "prefix": t["prefix"], "created_at": t["created_at"],
             "expires_at": t["expires_at"], "last_used": t["last_used"], "revoked": bool(t["revoked"]),
             "spaces": grants,
+            "revealable": bool(enc) and self._reveal_enabled(),
+            "last4": t["token_last4"] or "",
+            "regenerated_at": t["regenerated_at"],
         }
 
     def _grants(self, user: dict[str, Any], raw: Any) -> list[tuple[str, str]]:
@@ -1133,23 +1276,64 @@ class ApiRoutes:
         plain, digest, prefix = new_api_token()
         tid = new_id()
         self.db.execute(
-            "INSERT INTO api_tokens(id,name,token_hash,prefix,owner_id,expires_at,created_at) VALUES(?,?,?,?,?,?,?)",
-            (tid, name, digest, prefix, user["id"], time.time() + days * 86400 if days > 0 else None, utcnow()),
+            "INSERT INTO api_tokens(id,name,token_hash,prefix,owner_id,expires_at,created_at,"
+            "token_enc,token_last4) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                tid, name, digest, prefix, user["id"],
+                time.time() + days * 86400 if days > 0 else None, utcnow(),
+                encrypt_secret(plain, self.db.data_dir), plain[-4:],
+            ),
         )
         for sid, access in grants:
             self.db.execute("INSERT INTO token_spaces VALUES(?,?,?)", (tid, sid, access))
         self.db.audit(user["username"], "token_create", name, _ip(request))
         t = self.db.one("SELECT * FROM api_tokens WHERE id=?", (tid,))
-        return _json({"token": plain, "info": self._token_view(t)}, 201)
+        view = self._token_view(t)
+        return _json(
+            {
+                "token": plain,
+                "info": view,
+                "revealable": view["revealable"],
+                "snippets": self._snippets(request, plain),
+            },
+            201,
+        )
 
-    def _own_token(self, request: Request, user: dict[str, Any]) -> dict[str, Any]:
+    def _own_token(
+        self, request: Request, user: dict[str, Any], *, owner_only: bool = False
+    ) -> dict[str, Any]:
+        """Look up one of the caller's tokens.
+
+        ``owner_only`` disables the superadmin override. Reading or replacing a
+        *secret* must never let one account touch another account's credential,
+        so reveal/regenerate pass it; renaming, revoking and deleting keep the
+        override so an admin can clean up after a user who lost access.
+        """
         t = self.db.one(
             "SELECT * FROM api_tokens WHERE id=? AND (owner_id=? OR ?)",
-            (request.path_params["tid"], user["id"], user["role"] == "superadmin"),
+            (
+                request.path_params["tid"],
+                user["id"],
+                user["role"] == "superadmin" and not owner_only,
+            ),
         )
         if not t:
             raise ApiError("token not found", 404)
         return t
+
+    def _token_password_ok(self, request: Request, user: dict[str, Any], body: dict[str, Any]) -> None:
+        """Confirm the account password, rate-limited per user + IP.
+
+        Keyed per user rather than per token so minting extra tokens cannot buy
+        extra password guesses, and failures are audited.
+        """
+        key = f"reveal:{user['id']}:{_ip(request)}"
+        if not self.d.limiter.hit(key, REVEAL_LIMIT, REVEAL_WINDOW):
+            raise ApiError("too many password attempts; try again later", 429)
+        if not verify_password(str(body.get("password", "")), user["password_hash"]):
+            self.db.audit(user["username"], "token_password_failed", ip=_ip(request))
+            raise ApiError("your password is incorrect", 403)
+        self.d.limiter.reset(key)
 
     @route("/tokens/{tid}", ["GET"])
     async def get_token(self, request, user, body):
@@ -1167,12 +1351,80 @@ class ApiRoutes:
                 self.db.execute("INSERT INTO token_spaces VALUES(?,?,?)", (t["id"], sid, access))
         return _json({"token": self._token_view(self._own_token(request, user))})
 
-    @route("/tokens/{tid}", ["DELETE"])
+    @route("/tokens/{tid}/reveal", ["POST"])
+    async def reveal_token(self, request, user, body):
+        """Return the plaintext token once the account password is confirmed."""
+        t = self._own_token(request, user, owner_only=True)
+        if not self._reveal_enabled():
+            raise ApiError("revealing API tokens is disabled", 400)
+        if not (t["token_enc"] or ""):
+            raise ApiError("this token was created before reveal support; regenerate it first", 400)
+        self._token_password_ok(request, user, body)
+        plain = decrypt_secret(t["token_enc"], self.db.data_dir)
+        self.db.audit(user["username"], "token_reveal", t["name"], _ip(request))
+        return _json({"token": plain, "snippets": self._snippets(request, plain)})
+
+    @route("/tokens/{tid}/regenerate", ["POST"])
+    async def regenerate_token(self, request, user, body):
+        """Issue a new secret for an existing token (same name, grants, expiry)."""
+        t = self._own_token(request, user, owner_only=True)
+        self._token_password_ok(request, user, body)
+        if t["revoked"]:
+            raise ApiError("this token is revoked; create a new one instead", 400)
+        # A regenerated key must actually work, so an expired token gets a fresh
+        # window instead of being reborn already dead.
+        expires = t["expires_at"]
+        if expires is not None and expires <= time.time():
+            days = int(self.db.system.get("token_default_days") or 0)
+            expires = time.time() + days * 86400 if days > 0 else None
+        plain, digest, prefix = new_api_token()
+        self.db.execute(
+            "UPDATE api_tokens SET token_hash=?, prefix=?, token_enc=?, token_last4=?, "
+            "regenerated_at=?, revoked=0, expires_at=? WHERE id=?",
+            (
+                digest, prefix, encrypt_secret(plain, self.db.data_dir), plain[-4:],
+                utcnow(), expires, t["id"],
+            ),
+        )
+        self.db.audit(user["username"], "token_regenerate", t["name"], _ip(request))
+        fresh = self.db.one("SELECT * FROM api_tokens WHERE id=?", (t["id"],))
+        return _json(
+            {
+                "token": plain,
+                "info": self._token_view(fresh),
+                "snippets": self._snippets(request, plain),
+            }
+        )
+
+    @route("/tokens/{tid}/revoke", ["POST"])
     async def revoke_token(self, request, user, body):
         t = self._own_token(request, user)
         self.db.execute("UPDATE api_tokens SET revoked=1 WHERE id=?", (t["id"],))
         self.db.audit(user["username"], "token_revoke", t["name"], _ip(request))
-        return _json({"status": "ok"})
+        return _json({"token": self._token_view(self._own_token(request, user))})
+
+    @route("/tokens/{tid}", ["DELETE"])
+    async def delete_token(self, request, user, body):
+        """Permanently delete a token (v0.18.0: DELETE used to revoke)."""
+        t = self._own_token(request, user)
+        self.db.execute("DELETE FROM token_spaces WHERE token_id=?", (t["id"],))
+        self.db.execute("DELETE FROM api_tokens WHERE id=?", (t["id"],))
+        self.db.audit(user["username"], "token_delete", t["name"], _ip(request))
+        return _json({"deleted": 1})
+
+    @route("/tokens/cleanup", ["POST"])
+    async def cleanup_tokens(self, request, user, body):
+        """Delete every revoked or expired token owned by the caller."""
+        rows = self.db.query(
+            "SELECT id, name FROM api_tokens WHERE owner_id=? AND "
+            "(revoked=1 OR (expires_at IS NOT NULL AND expires_at<=?))",
+            (user["id"], time.time()),
+        )
+        for row in rows:
+            self.db.execute("DELETE FROM token_spaces WHERE token_id=?", (row["id"],))
+            self.db.execute("DELETE FROM api_tokens WHERE id=?", (row["id"],))
+        self.db.audit(user["username"], "token_cleanup", str(len(rows)), _ip(request))
+        return _json({"deleted": len(rows)})
 
     # ---------------------------------------------------------- superadmin #
     @route("/admin/users", ["GET"], admin=True)
@@ -1307,11 +1559,19 @@ class ApiRoutes:
         return _json(
             {
                 "settings": self.db.system.public_view(),
+                "limits": {"export_max_mb": self._export_max_mb()},
                 "supported_engines": sorted(SUPPORTED_ENGINES),
                 "migrations": self.db.migration_info(),
                 "data_dir": str(self.db.data_dir),
             }
         )
+
+    def _export_max_mb(self) -> int:
+        try:
+            value = int(self.db.system.get("export_max_mb"))
+        except (TypeError, ValueError):
+            return 100
+        return value if value > 0 else 100
 
     @route("/admin/system-settings", ["PUT"], admin=True)
     async def system_put(self, request, user, body):
@@ -1323,8 +1583,26 @@ class ApiRoutes:
             if self.db.system.is_locked(key):
                 continue
             self.db.system.set(key, str(value), user["username"])
+        self.apply_log_level()
+        if self.db.system.get("allow_token_reveal").strip().lower() not in {"1", "true", "yes", "on"}:
+            # The toggle promises that only the hash is kept, so drop the
+            # ciphertext instead of leaving readable secrets on disk.
+            self.db.execute("UPDATE api_tokens SET token_enc='' WHERE token_enc<>''")
         self.db.audit(user["username"], "system_settings", ip=_ip(request))
-        return _json({"settings": self.db.system.public_view()})
+        return _json(
+            {"settings": self.db.system.public_view(), "limits": {"export_max_mb": self._export_max_mb()}}
+        )
+
+    def apply_log_level(self) -> None:
+        """Apply the stored ``log_level`` now (no restart needed)."""
+        level = self.db.system.get("log_level").strip().lower()
+        if level not in LOG_LEVELS:
+            level = "info"
+        numeric = getattr(logging, level.upper(), logging.INFO)
+        logging.getLogger().setLevel(numeric)
+        logging.getLogger("uvicorn").setLevel(numeric)
+        logging.getLogger("uvicorn.error").setLevel(numeric)
+        logging.getLogger("uvicorn.access").setLevel(numeric)
 
     def _db_overrides(self, body: dict[str, Any]) -> dict[str, str]:
         incoming = body.get("settings", {})
@@ -1416,10 +1694,16 @@ class ApiRoutes:
         payload = await asyncio.to_thread(
             portability.export_instance, self.db, self.d.spaces, [str(i) for i in include], __version__
         )
+        blob = json.dumps(payload, ensure_ascii=False)
+        limit = self._export_max_mb()
+        if len(blob.encode()) > limit * 1024 * 1024:
+            raise ApiError(
+                f"export is larger than the {limit} MB limit; narrow the included data", 413
+            )
         self.db.audit(user["username"], "export", ",".join(payload["include"]), _ip(request))
         name = portability.new_export_name(self.db.backend.engine)
         return Response(
-            json.dumps(payload, ensure_ascii=False),
+            blob,
             media_type="application/json",
             headers={"Content-Disposition": f'attachment; filename="{name}"', "X-Export-Name": name},
         )
@@ -1427,6 +1711,9 @@ class ApiRoutes:
     @route("/admin/import", ["POST"], admin=True)
     async def import_all(self, request, user, body):
         """Import an export file into the CURRENT database. ``mode`` skip|overwrite; ``dry_run`` previews."""
+        limit = self._export_max_mb()
+        if len(json.dumps(body.get("data") or {}, ensure_ascii=False).encode()) > limit * 1024 * 1024:
+            raise ApiError(f"import payload is larger than the {limit} MB limit", 413)
         dry = bool(body.get("dry_run"))
         if not dry:
             self._confirm(user, body)

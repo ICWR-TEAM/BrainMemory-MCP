@@ -123,7 +123,7 @@ def test_test_connection_and_copy_switch(tmp_path, target):
     assert db.site_get("site_name") == "Again"
     assert client.get("/api/admin/audit", headers=h2).json()["audit"]
     info = db.migration_info()["app database"]
-    assert info["applied"] == [1, 2] and info["latest"] == 2
+    assert info["applied"] == [1, 2, 3] and info["latest"] == 3
 
     # a copy into a non-empty target is refused
     if engine != "sqlite":

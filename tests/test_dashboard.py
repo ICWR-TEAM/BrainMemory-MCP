@@ -44,8 +44,8 @@ def admin_session(client, pw):
 
 def test_migration_on_empty_db_and_seed(tmp_path):
     db = AppDB(tmp_path)
-    assert db.migrated == [1, 2]
-    assert migration_status(tmp_path)["app.db"]["applied"] == [1, 2]
+    assert db.migrated == [1, 2, 3]
+    assert migration_status(tmp_path)["app.db"]["applied"] == [1, 2, 3]
     assert db.find_space("default") is not None
     assert db.superadmin()["username"] == "admin"
 
@@ -177,7 +177,7 @@ def test_space_isolation_membership_and_tokens(env, tmp_path):
     # the default space is untouched by Team data
     assert spaces.store_for("default").list_all() == []
 
-    # revoked token no longer authenticates
+    # deleting a token no longer authenticates (DELETE is permanent since v0.18.0)
     tid = r.json()["info"]["id"]
     assert client.delete(f"/api/tokens/{tid}", headers=ah).status_code == 200
     assert mw._principal(plain) is None

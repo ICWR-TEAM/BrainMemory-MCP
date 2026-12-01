@@ -157,6 +157,9 @@ GRAPH_DATA.nodes.forEach(n => {
   nodeById[n.id] = n;
 });
 const links = GRAPH_DATA.links.filter(l => nodeById[l.source] && nodeById[l.target]);
+// Memory content is user data: never let it reach innerHTML as markup.
+const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 document.getElementById('statNodes').textContent = GRAPH_DATA.nodes.length;
 document.getElementById('statLinks').textContent = links.length;
@@ -166,7 +169,7 @@ const legendEl = document.getElementById('legend');
 categories.forEach(c => {
   const row = document.createElement('div');
   row.style.color = colorOf[c];
-  row.innerHTML = `<span class="dot" style="background:${colorOf[c]}"></span>${c}`;
+  row.innerHTML = `<span class="dot" style="background:${esc(colorOf[c])}"></span>${esc(c)}`;
   row.onclick = () => filterCategory(c);
   legendEl.appendChild(row);
 });
@@ -188,7 +191,7 @@ const Graph = ForceGraph3D({ rendererConfig: { antialias: true, alpha: false, po
   .graphData({ nodes: GRAPH_DATA.nodes, links })
   .backgroundColor('#000000')
   .nodeLabel(n => `<div style="max-width:280px;font-size:12px;line-height:1.4;color:#fff;background:#000;padding:6px 10px;border:1px solid #00eaff;font-family:monospace;">
-      <b style="color:${n.color}">[${n.category}]</b><br/>${n.label}...
+      <b style="color:${esc(n.color)}">[${esc(n.category)}]</b><br/>${esc(n.label)}...
     </div>`)
   .nodeColor(n => n.color)
   .nodeVal('val')
@@ -226,11 +229,11 @@ function showInfo(n) {
   const info = document.getElementById('info');
   const body = document.getElementById('infoBody');
   body.innerHTML = `
-    <h2 style="color:${n.color}">${n.label}...</h2>
-    <span class="badge" style="border-color:${n.color};color:${n.color}">${n.category}</span>
-    <span class="badge">importance: ${n.importance}</span>
-    <p class="label-text" style="margin-top:8px;">Tags: ${n.tags.join(', ') || '—'}</p>
-    <p class="id-text">id: ${n.id}</p>
+    <h2 style="color:${esc(n.color)}">${esc(n.label)}...</h2>
+    <span class="badge" style="border-color:${esc(n.color)};color:${esc(n.color)}">${esc(n.category)}</span>
+    <span class="badge">importance: ${esc(n.importance)}</span>
+    <p class="label-text" style="margin-top:8px;">Tags: ${esc(n.tags.join(', ')) || '—'}</p>
+    <p class="id-text">id: ${esc(n.id)}</p>
   `;
   info.style.display = 'block';
   Graph.cameraPosition(

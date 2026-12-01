@@ -89,8 +89,130 @@
   const refreshChip = () => { const b = document.querySelector(".who b"); if (b) b.textContent = S.user.display_name || S.user.username; const a = document.querySelector(".avatar"); if (a) a.textContent = (S.user.username || "?").slice(0, 1); };
   let newToken = null;
   const fmt = (t) => (t ? new Date(typeof t === "number" ? t * 1000 : t).toLocaleString() : "-");
-  function field(label, input) { return [$("label", {}, label), input]; }
+  function field(label, input) { return $("div", { class: "fld" }, $("label", {}, label), input); }
   async function guard(out, fn) { try { await fn(); } catch (e) { msg(out, e.message, true); } }
+
+  // ---- clipboard: Clipboard API -> hidden textarea + execCommand -> select the text and tell the user ----
+  // The Clipboard API only exists in a secure context (HTTPS or localhost), so a dashboard opened over
+  // plain HTTP on a LAN IP used to do nothing at all when Copy was clicked.
+  function selectNode(el) {
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return true;
+    } catch (_) { return false; }
+  }
+  async function copyText(text, sourceEl) {
+    const value = String(text == null ? "" : text);
+    if (!value) { toast("Nothing to copy", true); return false; }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(value);
+        toast("Copied");
+        return true;
+      }
+    } catch (_) { /* not allowed here - try the old trick below */ }
+    try {
+      const ta = $("textarea", { readonly: true, "aria-hidden": "true", tabindex: "-1" });
+      ta.value = value;
+      ta.style.position = "fixed"; ta.style.top = "0"; ta.style.left = "-9999px"; ta.style.opacity = "0";
+      document.body.append(ta);
+      ta.focus(); ta.select();
+      try { ta.setSelectionRange(0, value.length); } catch (_) {}
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+      ta.remove();
+      if (ok) { toast("Copied"); return true; }
+    } catch (_) { /* fall through to manual selection */ }
+    if (sourceEl && selectNode(sourceEl)) toast("This browser blocks copying here - the text is selected, press Ctrl/Cmd + C", true);
+    else toast("This browser blocks copying here - select the text and press Ctrl/Cmd + C", true);
+    return false;
+  }
+  function copyButton(label, get, sourceEl, cls) {
+    return $("button", { type: "button", class: cls || "ghost sm", onclick: () => copyText(typeof get === "function" ? get() : get, sourceEl) }, label);
+  }
+
+  // ---- in-app modal dialogs: never prompt() / confirm() ----
+  // o: { title, content(node), buttons:[{label,value,kind,primary,onClick}], submitOnEnter, cancelValue }
+  function openModal(o) {
+    return new Promise((resolve) => {
+      const prev = document.activeElement;
+      let closed = false;
+      const panel = $("div", { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": o.title || "Dialog" });
+      const back = $("div", { class: "modal-back" }, panel);
+      const done = (v) => {
+        if (closed) return;
+        closed = true;
+        document.removeEventListener("keydown", onKey, true);
+        back.remove();
+        try { if (prev && prev.focus) prev.focus(); } catch (_) {}
+        resolve(v);
+      };
+      const cancel = () => done(o.cancelValue === undefined ? null : o.cancelValue);
+      const onKey = (e) => {
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancel(); }
+        else if (e.key === "Enter" && o.submitOnEnter !== false && !/^(TEXTAREA|BUTTON)$/.test((e.target && e.target.tagName) || "")) {
+          const b = panel.querySelector("button[data-primary]");
+          if (b) { e.preventDefault(); b.click(); }
+        }
+      };
+      const btns = (o.buttons || []).map((b) => $("button", { type: "button", class: b.kind || "", "data-primary": b.primary ? true : null, onclick: () => {
+        if (b.onClick) { const r = b.onClick(done); if (r === false) return; }
+        done(b.value === undefined ? true : b.value);
+      } }, b.label));
+      for (const part of [o.title ? $("h3", {}, o.title) : null, o.content, $("div", { class: "modal-actions" }, btns)]) if (part) panel.append(part);
+      back.addEventListener("mousedown", (e) => { if (e.target === back) cancel(); });
+      document.body.append(back);
+      document.addEventListener("keydown", onKey, true);
+      if (o.onReady) o.onReady(done);
+      const first = panel.querySelector("input,select,textarea") || btns[0];
+      if (first) setTimeout(() => { try { first.focus(); } catch (_) {} }, 20);
+    });
+  }
+  // ask({title,label,type,value}) -> Promise<string|null>; type "password" gets a Show/Hide toggle.
+  function ask(o) {
+    const input = o.type === "password" ? pwInput({ autocomplete: "current-password" }) : $("input", { type: o.type || "text" });
+    if (o.value != null) input.value = o.value;
+    if (o.placeholder) input.setAttribute("placeholder", o.placeholder);
+    if (o.min != null) input.setAttribute("min", o.min);
+    const control = input._wrap || input;
+    let value = null, confirmed = false;
+    return openModal({
+      title: o.title || "Enter a value",
+      content: $("div", {}, o.label ? lf(o.label, control, o.hint) : control),
+      buttons: [
+        { label: "Cancel", kind: "ghost", value: null },
+        { label: o.okLabel || "Continue", primary: true, onClick: () => { value = input.value; confirmed = true; } },
+      ],
+    }).then(() => (confirmed ? value : null));
+  }
+  // askConfirm({title,message,danger}) -> Promise<bool>
+  function askConfirm(o) {
+    return openModal({
+      title: o.title || "Please confirm",
+      content: $("p", { class: "mut modal-msg" }, o.message || ""),
+      submitOnEnter: !o.danger,
+      cancelValue: false,
+      buttons: [
+        { label: "Cancel", kind: "ghost", value: false },
+        { label: o.okLabel || "Confirm", kind: o.danger ? "danger" : "", primary: true, value: true },
+      ],
+    }).then((v) => v === true);
+  }
+
+  // ---- config snippets returned with a freshly created / revealed token ----
+  function snippetBlock(snippets) {
+    if (!snippets) return null;
+    const rows = [["SSE endpoint", snippets.sse_url], ["Claude Desktop (claude_desktop_config.json)", snippets.claude_desktop], ["Cursor (mcp.json)", snippets.cursor]].filter(([, v]) => v);
+    if (!rows.length) return null;
+    return $("div", { class: "snips" }, rows.map(([label, text]) => {
+      const pre = $("pre", { class: "snip" }, text);
+      return $("div", { class: "snip-row" }, $("div", { class: "snip-head" }, $("b", {}, label), copyButton("Copy", text, pre)), pre);
+    }));
+  }
 
   // ---- pages ----
   async function login() {
@@ -259,21 +381,77 @@
   }
 
   async function detail(sid, mid, body) {
-    const d = await api("/spaces/" + sid + "/memories/" + mid); const c = $("textarea", {}); c.value = d.memory.content;
-    const nd = $("input", { placeholder: "An extra fact about this memory" }), target = $("input", { placeholder: "Paste the other memory's ID" }), rel = $("input", { placeholder: "related_to" });
+    const d = await api("/spaces/" + sid + "/memories/" + mid); const m = d.memory;
+    const c = $("textarea", {}); c.value = m.content;
+    const cat = $("input", { value: m.category || "general", placeholder: "general" });
+    const tg = $("input", { value: (m.tags || []).join(", "), placeholder: "comma, separated" });
+    const imp = $("select", {}, [1, 2, 3, 4, 5].map((i) => $("option", { value: i, selected: i === m.importance }, i + (i === 1 ? " - trivial" : i === 5 ? " - critical" : ""))));
+    const nd = $("input", { placeholder: "An extra fact about this memory" }), rel = $("input", { value: "related_to", placeholder: "related_to" });
     const reload = () => detail(sid, mid, body);
-    body.replaceChildren($("div", { class: "card" }, $("button", { class: "ghost sm", onclick: () => memoryPage(sid) }, "← Back to list"), $("p", { class: "mut" }, "ID " + mid + " · category " + d.memory.category + " · importance " + d.memory.importance + " · updated " + fmt(d.memory.updated_at)),
+    const picker = memoryPicker(sid, mid);
+    body.replaceChildren($("div", { class: "card" }, $("button", { class: "ghost sm", onclick: () => memoryPage(sid) }, "← Back to list"), $("p", { class: "mut" }, "ID " + mid + " · updated " + fmt(m.updated_at) + " · created " + fmt(m.created_at)),
       lf("Content", c),
-      $("div", { class: "row", style: "margin-top:8px" }, $("button", { onclick: () => guard(null, async () => { await api("/spaces/" + sid + "/memories/" + mid, { method: "PATCH", body: { content: c.value } }); toast("Saved"); }) }, "Save changes"),
-        $("button", { class: "danger", onclick: () => guard(null, async () => { if (confirm("Move this memory to the trash?")) { await api("/spaces/" + sid + "/memories/" + mid, { method: "DELETE" }); toast("Moved to trash"); memoryPage(sid); } }) }, "Delete"))),
+      $("div", { class: "cols" }, lf("Category", cat, "Used to group memories"), lf("Tags", tg, "Comma separated"), lf("Importance", imp)),
+      $("div", { class: "row", style: "margin-top:8px" }, $("button", { onclick: () => guard(null, async () => {
+        await api("/spaces/" + sid + "/memories/" + mid, { method: "PATCH", body: { content: c.value, category: cat.value.trim() || "general", tags: tg.value.split(",").map((x) => x.trim()).filter(Boolean), importance: +imp.value } });
+        toast("Saved");
+      }) }, "Save changes"),
+        $("button", { class: "danger", onclick: () => guard(null, async () => {
+          if (await askConfirm({ title: "Move to trash?", message: "This memory goes to the trash, where you can restore it later.", danger: true, okLabel: "Move to trash" })) {
+            await api("/spaces/" + sid + "/memories/" + mid, { method: "DELETE" }); toast("Moved to trash"); memoryPage(sid);
+          }
+        }) }, "Delete"))),
       $("div", { class: "card" }, $("h3", {}, "Details"), d.details.length ? d.details.map((x) => $("div", { class: "row", style: "margin-bottom:6px" }, $("span", {}, x.content), $("button", { class: "danger sm", "aria-label": "Remove detail", onclick: () => guard(null, async () => { await api("/spaces/" + sid + "/details/" + x.id, { method: "DELETE" }); reload(); }) }, "Remove"))) : $("p", { class: "mut" }, "No details yet."),
         lf("Add a detail", nd), $("button", { onclick: () => guard(null, async () => { await api("/spaces/" + sid + "/memories/" + mid + "/details", { method: "POST", body: { content: nd.value } }); reload(); }) }, "Add detail")),
-      $("div", { class: "card" }, $("h3", {}, "Links"), [...d.links.outgoing.map((l) => ["→", l.target_id, l]), ...d.links.incoming.map((l) => ["←", l.source_id, l])].map(([a, id, l]) => $("div", { class: "row", style: "margin-bottom:6px" }, a, $("code", {}, l.relation), $("a", { href: "#/memory/" + sid, onclick: (e) => { e.preventDefault(); detail(sid, id, body); } }, id.slice(0, 8)),
+      $("div", { class: "card" }, $("h3", {}, "Links"), [...d.links.outgoing.map((l) => ["→", l.target_id, l]), ...d.links.incoming.map((l) => ["←", l.source_id, l])].map(([a, id, l]) => $("div", { class: "row link-row" }, $("span", { class: "dir" }, a), $("code", {}, l.relation),
+        $("a", { href: "#/memory/" + sid, class: "link-txt", onclick: (e) => { e.preventDefault(); detail(sid, id, body); } }, l.content || "(deleted)"),
         $("button", { class: "danger sm", "aria-label": "Remove link", onclick: () => guard(null, async () => { await api("/spaces/" + sid + "/links", { method: "DELETE", body: { source_id: l.source_id, target_id: l.target_id, relation: l.relation } }); reload(); }) }, "Remove"))),
         !d.links.outgoing.length && !d.links.incoming.length ? $("p", { class: "mut" }, "Not linked to other memories yet.") : null,
-        $("div", { class: "cols" }, lf("Target memory ID", target, "Open the other memory to copy its ID"), lf("Relation", rel, "Leave empty for related_to")),
-        $("button", { onclick: () => guard(null, async () => { await api("/spaces/" + sid + "/links", { method: "POST", body: { source_id: mid, target_id: target.value.trim(), relation: rel.value.trim() || "related_to" } }); reload(); }) }, "Add link")),
-      $("div", { class: "card" }, $("h3", {}, "History"), (d.history || []).length ? table(["Version", "When", "Change", "Content then"], d.history.map((x) => ["v" + x.version, fmt(x.changed_at || x.created_at), x.change || "", ((x.memory && x.memory.content) || "").slice(0, 90)])) : $("p", { class: "mut" }, "No earlier versions.")));
+        $("h4", { style: "margin-top:16px" }, "Link to another memory"),
+        picker.el, lf("Relation", rel, "Leave empty for related_to"),
+        $("button", { onclick: () => guard(null, async () => {
+          const target = picker.get();
+          if (!target) throw new Error("pick a memory to link to");
+          await api("/spaces/" + sid + "/links", { method: "POST", body: { source_id: mid, target_id: target, relation: rel.value.trim() || "related_to" } });
+          toast("Link added"); reload();
+        }) }, "Add link")),
+      $("div", { class: "card" }, $("h3", {}, "History"), (d.history || []).length ? table(["Version", "When", "Change", "Content then", ""], d.history.map((x) => ["v" + x.version, fmt(x.changed_at || x.created_at), x.change || "", ((x.memory && x.memory.content) || "").slice(0, 90),
+        $("button", { class: "ghost sm", onclick: () => guard(null, async () => {
+          if (await askConfirm({ title: "Roll back to v" + x.version + "?", message: "The current content is saved to the history first, so this can be undone.", okLabel: "Roll back" })) {
+            await api("/spaces/" + sid + "/memories/" + mid + "/rollback", { method: "POST", body: { version_id: x.version_id } }); toast("Rolled back to v" + x.version); reload();
+          }
+        }) }, "Rollback to this version")])) : $("p", { class: "mut" }, "No earlier versions.")));
+  }
+
+  // Searchable, paginated picker for one memory of a space (used when creating a link).
+  function memoryPicker(sid, excludeId) {
+    const list = $("div", { class: "mpick-list" }), pager = $("div", { class: "row tight" }), q = $("input", { type: "search", placeholder: "Search this memory's memories" }), chosen = $("div", { class: "mpick-chosen mut" }, "No memory selected yet");
+    let page = 0, total = 0, timer = 0, picked = null; const size = 6;
+    function render() {
+      chosen.textContent = picked ? "Selected: " + picked.content.slice(0, 90) : "No memory selected yet";
+      chosen.classList.toggle("mut", !picked);
+    }
+    async function load() {
+      const p = new URLSearchParams({ limit: size, offset: page * size });
+      if (q.value.trim()) { p.set("q", q.value.trim()); p.set("sort", "relevance"); }
+      let r;
+      try { r = await api("/spaces/" + sid + "/memories?" + p.toString()); } catch (e) { toast(e.message, true); return; }
+      total = r.total;
+      const rows = (r.memories || []).filter((x) => x.id !== excludeId);
+      list.replaceChildren(...(rows.length ? rows.map((x) => {
+        const b = $("button", { type: "button", class: "mpick" + (picked && picked.id === x.id ? " on" : ""), onclick: () => {
+          picked = x; list.querySelectorAll(".mpick.on").forEach((el) => el.classList.remove("on")); b.classList.add("on"); render();
+        } }, $("span", { class: "mpick-txt" }, x.content.slice(0, 140) + (x.content.length > 140 ? "..." : "")), $("span", { class: "mut mpick-meta" }, x.category + " · " + x.importance));
+        return b;
+      }) : [$("div", { class: "empty" }, "No memories match")]));
+      const pages = Math.max(1, Math.ceil(total / size));
+      pager.replaceChildren($("button", { type: "button", class: "ghost sm", disabled: page === 0, onclick: () => { page--; load(); } }, "Prev"),
+        $("span", { class: "mut" }, "Page " + (page + 1) + " / " + pages + " · " + total + " memories"),
+        $("button", { type: "button", class: "ghost sm", disabled: page >= pages - 1, onclick: () => { page++; load(); } }, "Next"));
+    }
+    q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => { page = 0; load(); }, 250); });
+    load();
+    return { el: $("div", {}, lf("Find a memory to link to", q), list, pager, chosen), get: () => (picked ? picked.id : "") };
   }
 
   function killGraph() { if (S.g3d) { S.g3d.destroy(); S.g3d = null; } }
@@ -362,11 +540,26 @@
   }
   async function trash(sid, body) {
     const lv = listView({
-      path: "/spaces/" + sid + "/trash", key: "trash", head: ["Memory", "Deleted", ""], empty: "The trash is empty",
-      cells: (t) => [((t.memory && t.memory.content) || "").slice(0, 160), fmt(t.deleted_at), $("button", { class: "ghost sm", onclick: () => guard(null, async () => { await api("/spaces/" + sid + "/trash/" + (t.memory && t.memory.id || t.id) + "/restore", { method: "POST" }); toast("Memory restored"); lv.reload(); }) }, "Restore")],
+      path: "/spaces/" + sid + "/trash", key: "trash", head: ["Memory", "Deleted", "Actions"], empty: "The trash is empty",
+      cells: (t) => {
+        const id = (t.memory && t.memory.id) || t.id;
+        return [((t.memory && t.memory.content) || "").slice(0, 160), fmt(t.deleted_at), $("div", { class: "row tight" },
+          $("button", { class: "ghost sm", onclick: () => guard(null, async () => { await api("/spaces/" + sid + "/trash/" + id + "/restore", { method: "POST" }); toast("Memory restored"); lv.reload(); }) }, "Restore"),
+          $("button", { class: "danger sm", onclick: () => guard(null, async () => {
+            if (await askConfirm({ title: "Delete permanently?", message: "This removes the memory from the trash for good. It cannot be restored.", danger: true, okLabel: "Delete permanently" })) {
+              await api("/spaces/" + sid + "/trash/purge", { method: "POST", body: { ids: [id] } }); toast("Deleted permanently"); lv.reload();
+            }
+          }) }, "Delete permanently"))];
+      },
       filters: [{ key: "q", type: "search", label: "Search the trash", placeholder: "Text inside a deleted memory" }],
     });
-    body.replaceChildren($("div", { class: "card" }, lv.el));
+    body.replaceChildren($("div", { class: "card" }, $("div", { class: "row", style: "justify-content:space-between;align-items:flex-start" },
+      $("div", {}, $("h3", { style: "margin:0" }, "Trash"), $("p", { class: "mut", style: "margin:4px 0 0;font-size:12px" }, "Deleted memories stay here until you restore them or empty the trash.")),
+      $("button", { class: "danger", onclick: () => guard(null, async () => {
+        if (await askConfirm({ title: "Empty the trash?", message: "Every memory in this trash is deleted permanently. This cannot be undone.", danger: true, okLabel: "Empty trash" })) {
+          const r = await api("/spaces/" + sid + "/trash", { method: "DELETE" }); toast("Trash emptied (" + (r.deleted || 0) + " deleted)"); lv.reload();
+        }
+      }) }, "Empty trash")), lv.el));
   }
 
   async function members(sid, owner, body) {
@@ -385,7 +578,11 @@
     const file = $("input", { type: "file", accept: "application/json,.json" }), mode = $("select", {}, $("option", { value: "skip" }, "Skip memories that already exist"), $("option", { value: "overwrite" }, "Overwrite memories that already exist"));
     body.replaceChildren($("div", { class: "card" }, $("h3", {}, "General"), lf("Name", n), lf("Description", d),
       $("div", { class: "row" }, $("button", { onclick: () => guard(null, async () => { await api("/spaces/" + sid, { method: "PATCH", body: { name: n.value, description: d.value } }); toast("Saved"); }) }, "Save"),
-        sid !== "default" ? $("button", { class: "danger", onclick: () => guard(null, async () => { if (confirm("Delete this memory and everything in it?")) { await api("/spaces/" + sid, { method: "DELETE" }); toast("Memory deleted"); go("/memory"); } }) }, "Delete memory") : null)),
+        sid !== "default" ? $("button", { class: "danger", onclick: () => guard(null, async () => {
+          if (await askConfirm({ title: "Delete this memory space?", message: "Every memory, detail and link inside it is deleted. This cannot be undone.", danger: true, okLabel: "Delete memory" })) {
+            await api("/spaces/" + sid, { method: "DELETE" }); toast("Memory deleted"); go("/memory");
+          }
+        }) }, "Delete memory") : null)),
       $("div", { class: "card" }, $("h3", {}, "Export / import (JSON)"), $("p", { class: "mut", style: "margin-top:-6px" }, "The file contains every memory, detail and link of this space. It can be imported into a space on any database type."),
         $("div", { class: "row" }, $("button", { class: "ghost", onclick: () => guard(null, async () => { const nm = await download("/spaces/" + sid + "/export", {}, "memory-" + sp.name.replace(/\W+/g, "-") + ".json"); toast("Exported " + nm); }) }, "Export JSON")),
         $("div", { class: "cols", style: "margin-top:14px" }, lf("JSON file to import", file), lf("If a memory already exists", mode)),
@@ -399,9 +596,13 @@
     const names = new Map();
     function renderSum() { sum.replaceChildren(...(sel.size ? [...sel.entries()].map(([id, a]) => $("span", { class: "tag" }, (names.get(id) || id.slice(0, 6)) + " (" + a + ")")) : [$("span", { class: "mut" }, "Nothing selected yet")])); }
     async function load() {
-      const r = await api("/spaces?limit=" + size + "&offset=" + page * size + "&q=" + encodeURIComponent(q.value.trim())); total = r.total;
-      r.spaces.forEach((s) => names.set(s.id, s.name));
-      list.replaceChildren(...(r.spaces.length ? r.spaces.map((s) => { const c = $("input", { type: "checkbox", checked: sel.has(s.id), onchange: () => { c.checked ? sel.set(s.id, a.value) : sel.delete(s.id); renderSum(); } }); const a = $("select", { class: "acc", "aria-label": "Access for " + s.name, onchange: () => { if (sel.has(s.id)) { sel.set(s.id, a.value); renderSum(); } } }, $("option", { value: "read" }, "read only"), $("option", { value: "write" }, "read + write")); if (sel.get(s.id)) a.value = sel.get(s.id); return $("div", { class: "pick" }, $("label", { class: "chk" }, c, s.name), a); }) : [$("div", { class: "empty" }, "No memory spaces match")]));
+      let r;
+      try { r = await api("/spaces?limit=" + size + "&offset=" + page * size + "&q=" + encodeURIComponent(q.value.trim())); }
+      catch (e) { list.replaceChildren($("div", { class: "empty" }, e.message)); pager.replaceChildren(); return; }
+      total = r.total || 0;
+      const rows = r.spaces || [];
+      rows.forEach((s) => names.set(s.id, s.name));
+      list.replaceChildren(...(rows.length ? rows.map((s) => { const c = $("input", { type: "checkbox", checked: sel.has(s.id), onchange: () => { c.checked ? sel.set(s.id, a.value) : sel.delete(s.id); renderSum(); } }); const a = $("select", { class: "acc", "aria-label": "Access for " + s.name, onchange: () => { if (sel.has(s.id)) { sel.set(s.id, a.value); renderSum(); } } }, $("option", { value: "read" }, "read only"), $("option", { value: "write" }, "read + write")); if (sel.get(s.id)) a.value = sel.get(s.id); return $("div", { class: "pick" }, $("label", { class: "chk" }, c, s.name), a); }) : [$("div", { class: "empty" }, "No memory spaces match")]));
       const pages = Math.max(1, Math.ceil(total / size)); pager.replaceChildren($("button", { type: "button", class: "ghost sm", disabled: page === 0, onclick: () => { page--; load(); } }, "Prev"), $("span", { class: "mut" }, "Page " + (page + 1) + " / " + pages + " · " + total + " spaces"), $("button", { type: "button", class: "ghost sm", disabled: page >= pages - 1, onclick: () => { page++; load(); } }, "Next")); renderSum();
     }
     q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => { page = 0; load(); }, 250); });
@@ -412,11 +613,23 @@
   async function access(tid) {
     if (tid) { const { token } = await api("/tokens/" + tid); return tokenDetail(token); }
     const name = $("input", { placeholder: "e.g. claude-desktop", maxlength: 80 }), days = $("input", { type: "number", min: 0, value: 90 }), picker = spacePicker();
-    const tokenCard = newToken ? $("div", { class: "card" }, $("b", {}, "Copy this token now - it is shown only once (" + newToken.name + "):"), $("pre", {}, newToken.token),
-      $("div", { class: "row" }, $("button", { onclick: async () => { try { await navigator.clipboard.writeText(newToken.token); toast("Token copied"); } catch (_) { toast("Select the token text and copy it manually", true); } } }, "Copy"), $("button", { class: "ghost", onclick: () => { newToken = null; access(); } }, "I have saved it"))) : null;
+    const tokenPre = newToken ? $("pre", { class: "tok" }, newToken.token) : null;
+    const tokenCard = newToken ? $("div", { class: "card" }, $("h3", {}, "Token created"), $("p", { class: "mut", style: "margin-top:-6px" }, "Copy this token now - it is the only time it is shown in full (" + newToken.name + "). " + (newToken.revealable ? "You can reveal it again later from the token page if revealing stays enabled." : "Revealing is disabled, so it cannot be shown again - store it somewhere safe.")),
+      tokenPre,
+      $("div", { class: "row" }, copyButton("Copy token", newToken.token, tokenPre), $("button", { class: "ghost", onclick: () => { newToken = null; access(); } }, "I have saved it")),
+      newToken.snippets ? [$("h4", { style: "margin-top:18px" }, "Ready-to-paste client configuration"), snippetBlock(newToken.snippets)] : null) : null;
     const tokens = listView({
-      path: "/tokens", key: "tokens", head: ["Name", "Prefix", "Memories", "Expires", "Last used", "Status"], empty: "No API tokens yet",
-      cells: (t) => [$("a", { href: "#/access/" + t.id }, t.name), t.prefix + "...", t.spaces.map((x) => x.name + " (" + x.access + ")").join(", "), t.expires_at ? $("span", {}, fmt(t.expires_at), " ", badge(when(t.expires_at), t.expires_at * 1000 < Date.now() ? "bad" : (t.expires_at * 1000 - Date.now()) < 7 * 86400000 ? "warn" : "")) : "never", t.last_used ? fmt(t.last_used) : "never", t.revoked ? badge("revoked", "bad") : badge("active", "ok")],
+      path: "/tokens", key: "tokens", head: ["Name", "Prefix", "Memories", "Expires", "Last used", "Status", ""], empty: "No API tokens yet",
+      cells: (t) => [$("a", { href: "#/access/" + t.id }, t.name),
+        $("span", {}, t.prefix + "...", t.last4 ? $("small", { class: "hint" }, "ends " + t.last4) : null),
+        t.spaces.map((x) => x.name + " (" + x.access + ")").join(", "),
+        t.expires_at ? $("span", {}, fmt(t.expires_at), " ", badge(when(t.expires_at), t.expires_at * 1000 < Date.now() ? "bad" : (t.expires_at * 1000 - Date.now()) < 7 * 86400000 ? "warn" : "")) : "never",
+        t.last_used ? fmt(t.last_used) : "never",
+        t.revoked ? badge("revoked", "bad") : badge("active", "ok"),
+        $("div", { class: "row tight" },
+          t.revealable ? showKeyModalButton(t) : (t.revoked ? null : $("span", { class: "mut" }, "not revealable")),
+          deleteTokenButton(t, () => tokens.reload(), "danger sm"),
+          $("a", { href: "#/access/" + t.id, class: "btn ghost sm" }, "Open"))],
       filters: [{ key: "q", type: "search", label: "Search tokens", placeholder: "Name or prefix" }, { key: "status", type: "select", label: "Status", options: [["", "All"], ["active", "Active"], ["expired", "Expired"], ["revoked", "Revoked"]] }],
       sorts: [["created", "Created"], ["name", "Name"], ["last_used", "Last used"], ["expires", "Expires"]], sort: "created", size: 10,
     });
@@ -426,23 +639,117 @@
       filters: [{ key: "q", type: "search", label: "Search", placeholder: "Memory name" }],
     });
     const url = location.origin + "/sse";
+    const urlPre = $("pre", {}, url + "\nAuthorization: Bearer <token>");
     shell("/access", "Access", [tokenCard, $("div", { class: "card" }, $("h3", {}, "Create API token"),
       $("div", { class: "cols" }, lf("Token name", name, "A label so you can recognise this token later"), lf("Expiration (days)", days, "0 means the token never expires")),
       $("h3", { style: "margin-top:8px" }, "Memory access"), picker.el,
-      $("div", { style: "margin-top:12px" }, $("button", { onclick: () => guard(null, async () => { const r = await api("/tokens", { method: "POST", body: { name: name.value, expires_days: +days.value, spaces: picker.get() } }); newToken = { name: r.info.name, token: r.token }; toast("Token created"); access(); }) }, "Create token"))),
-      $("div", { class: "card" }, $("h3", {}, "How to connect"), $("p", { class: "mut", style: "margin-top:-6px" }, "Point your MCP client at the SSE endpoint and send the token as a Bearer header:"), $("pre", {}, url + "\nAuthorization: Bearer <token>"),
-        $("button", { class: "ghost sm", onclick: async () => { try { await navigator.clipboard.writeText(url); toast("URL copied"); } catch (_) { toast("Copy failed", true); } } }, "Copy URL")),
-      $("div", { class: "card" }, $("h3", {}, "Your tokens"), tokens.el),
+      $("div", { style: "margin-top:12px" }, $("button", { onclick: () => guard(null, async () => { const r = await api("/tokens", { method: "POST", body: { name: name.value, expires_days: +days.value, spaces: picker.get() } }); newToken = { name: r.info.name, token: r.token, snippets: r.snippets, revealable: r.revealable !== false && r.info.revealable !== false }; toast("Token created"); access(); }) }, "Create token"))),
+      $("div", { class: "card" }, $("h3", {}, "How to connect"), $("p", { class: "mut", style: "margin-top:-6px" }, "Point your MCP client at the SSE endpoint and send the token as a Bearer header:"), urlPre,
+        copyButton("Copy URL", url, urlPre)),
+      $("div", { class: "card" }, $("div", { class: "row", style: "justify-content:space-between;align-items:flex-start" },
+        $("div", {}, $("h3", { style: "margin:0" }, "Your tokens"), $("p", { class: "mut", style: "margin:4px 0 0;font-size:12px" }, "Revoked and expired tokens stay listed until you clean them up.")),
+        $("button", { class: "ghost", onclick: () => guard(null, async () => {
+          if (!(await askConfirm({ title: "Clean up tokens?", message: "Every revoked or expired token you own is deleted permanently. Active tokens are kept.", danger: true, okLabel: "Clean up" }))) return;
+          const r = await api("/tokens/cleanup", { method: "POST" }); toast("Deleted " + (r.deleted || 0) + " token(s)"); tokens.reload();
+        }) }, "Clean up revoked and expired")), tokens.el),
       $("div", { class: "card" }, $("h3", {}, "Shared with me"), shared.el)]);
   }
 
-  function tokenDetail(t) {
+  // "Show key" asks for the account password, then reveals the plaintext (a <pre> with a Copy button) and
+  // hides it again after 30 s. Inline on the token page, in a modal from the token list.
+  async function revealKey(t) {
+    const pw = await ask({ title: "Show the API token", label: "Your account password", type: "password", hint: "The token is revealed once your password is confirmed. It hides again after 30 seconds.", okLabel: "Show key" });
+    if (pw == null) return null;
+    if (!pw) throw new Error("enter your password");
+    return api("/tokens/" + t.id + "/reveal", { method: "POST", body: { password: pw } });
+  }
+  function keyPanel(r, onHide) {
+    const pre = $("pre", { class: "tok" }, r.token);
+    return $("div", { class: "reveal" }, pre,
+      $("div", { class: "row" }, copyButton("Copy token", r.token, pre), $("button", { class: "ghost sm", onclick: onHide }, "Hide now")),
+      r.snippets ? snippetBlock(r.snippets) : null);
+  }
+  function showKeyButton(t) {
+    const box = $("div"), btn = $("button", { class: "ghost sm", onclick: () => guard(null, async () => {
+      if (btn.textContent === "Hide key") { clearTimeout(timer); box.replaceChildren(); btn.textContent = "Show key"; return; }
+      const r = await revealKey(t);
+      if (!r) return;
+      box.replaceChildren(keyPanel(r, () => { clearTimeout(timer); box.replaceChildren(); btn.textContent = "Show key"; }));
+      btn.textContent = "Hide key";
+      clearTimeout(timer); timer = setTimeout(() => { box.replaceChildren(); btn.textContent = "Show key"; }, 30000);
+    }) }, "Show key");
+    let timer = 0;
+    return $("div", { class: "reveal-wrap" }, btn, box);
+  }
+  // List version: the key is shown in a modal so the table stays readable, and the modal closes after 30 s.
+  // "Hide now" must close the modal through its own resolver, so the Escape handler and the promise are
+  // always cleaned up (removing the DOM node directly would leak both).
+  function showKeyModalButton(t) {
+    return $("button", { class: "ghost sm", onclick: () => guard(null, async () => {
+      const r = await revealKey(t);
+      if (!r) return;
+      let timer = 0, close = () => {};
+      const hide = () => { clearTimeout(timer); close(true); };
+      openModal({
+        title: "API token: " + t.name,
+        content: keyPanel(r, hide),
+        buttons: [{ label: "Done", primary: true }],
+        onReady: (done) => { close = done; timer = setTimeout(hide, 30000); },
+      }).then(() => clearTimeout(timer));
+    }) }, "Show key");
+  }
+
+  // Permanently delete a token (separate from Revoke).
+  function deleteTokenButton(t, after, cls) {
+    return $("button", { class: cls || "danger", onclick: () => guard(null, async () => {
+      if (!(await askConfirm({ title: "Delete this token permanently?", message: "\"" + t.name + "\" is removed for good, including its memory access. Any client using it stops working immediately. This cannot be undone.", danger: true, okLabel: "Delete permanently" }))) return;
+      await api("/tokens/" + t.id, { method: "DELETE" }); toast("Token deleted"); if (after) after();
+    }) }, "Delete permanently");
+  }
+
+  function tokenDetail(t, fresh) {
     const picker = spacePicker(t.spaces.map((x) => [x.space_id, x.access])); const nm = $("input", { value: t.name });
-    shell("/access", "Token: " + t.name, [$("div", { class: "card" }, $("p", { class: "mut" }, t.prefix + "... · " + (t.revoked ? "revoked" : "active") + " · expires " + (t.expires_at ? fmt(t.expires_at) : "never") + " · last used " + (t.last_used ? fmt(t.last_used) : "never")),
-      lf("Token name", nm), $("h3", {}, "Memory access"), picker.el,
+    const status = t.revoked ? badge("revoked", "bad") : t.expires_at && t.expires_at * 1000 < Date.now() ? badge("expired", "bad") : badge("active", "ok");
+    const facts = $("div", { class: "facts" },
+      $("div", {}, $("span", { class: "mut" }, "Status"), status),
+      $("div", {}, $("span", { class: "mut" }, "Prefix"), $("code", {}, t.prefix + "...")),
+      $("div", {}, $("span", { class: "mut" }, "Last 4 characters"), t.last4 ? $("code", {}, t.last4) : $("span", { class: "mut" }, "unknown")),
+      $("div", {}, $("span", { class: "mut" }, "Expires"), t.expires_at ? fmt(t.expires_at) : "never"),
+      $("div", {}, $("span", { class: "mut" }, "Last used"), t.last_used ? fmt(t.last_used) : "never"),
+      $("div", {}, $("span", { class: "mut" }, "Regenerated"), t.regenerated_at ? fmt(t.regenerated_at) : "never"),
+      $("div", {}, $("span", { class: "mut" }, "Revealable"), t.revealable ? badge("yes", "ok") : badge("no", "warn")));
+    const keyCard = $("div", { class: "card" }, $("h3", {}, "Key"),
+      $("p", { class: "mut", style: "margin-top:-6px" }, t.revealable
+        ? "Revealing needs your account password and is recorded in the audit log. The key hides again after 30 seconds."
+        : "This token cannot be revealed (revealing is disabled by the administrator, or the token was created before reveal support). Regenerate it to get a new revealable key."),
+      $("div", { class: "row" }, t.revealable ? showKeyButton(t) : null,
+        $("button", { class: "ghost", onclick: () => guard(null, async () => {
+          if (!(await askConfirm({ title: "Regenerate this token?", message: "A new key is created with the same name, memory access and expiry. The current key stops working immediately, so update every client that uses it.", danger: true, okLabel: "Regenerate" }))) return;
+          const pw = await ask({ title: "Confirm with your password", label: "Your account password", type: "password", okLabel: "Regenerate" });
+          if (pw == null) return;
+          const r = await api("/tokens/" + t.id + "/regenerate", { method: "POST", body: { password: pw } });
+          toast("Token regenerated");
+          // Re-render from the server so the status, last4, regenerated_at and revealable flags are current,
+          // and keep the new plaintext on screen (it is the only time it can be copied).
+          const view = (await api("/tokens/" + t.id)).token;
+          tokenDetail(view, { token: r.token, snippets: r.snippets });
+        }) }, "Regenerate")));
+    const freshCard = fresh ? $("div", { class: "card" }, $("h3", {}, "New key"), $("p", { class: "mut", style: "margin-top:-6px" }, "The previous key stopped working. Copy the new one now - it is the only time it is shown in full."),
+      (() => { const pre = $("pre", { class: "tok" }, fresh.token); return [$("div", {}, pre), $("div", { class: "row" }, copyButton("Copy token", fresh.token, pre))]; })(),
+      fresh.snippets ? snippetBlock(fresh.snippets) : null) : null;
+    shell("/access", "Token: " + t.name, [freshCard, $("div", { class: "card" }, facts,
+      lf("Token name", nm), $("h3", { style: "margin-top:12px" }, "Memory access"), picker.el,
       $("div", { class: "row", style: "margin-top:12px" }, $("button", { onclick: () => guard(null, async () => { await api("/tokens/" + t.id, { method: "PATCH", body: { name: nm.value, spaces: picker.get() } }); toast("Saved"); }) }, "Save changes"),
-        $("button", { class: "danger", onclick: () => guard(null, async () => { if (confirm("Revoke this token? Clients using it will stop working.")) { await api("/tokens/" + t.id, { method: "DELETE" }); toast("Token revoked"); go("/access"); } }) }, "Revoke token"),
-        $("a", { href: "#/access", class: "btn ghost" }, "Back"))) ]);
+        $("a", { href: "#/access", class: "btn ghost" }, "Back"))),
+      keyCard,
+      $("div", { class: "card" }, $("h3", {}, "Danger zone"),
+        $("p", { class: "mut", style: "margin-top:-6px" }, "Revoking keeps the token in the list but stops it working. Deleting removes it for good."),
+        $("div", { class: "row" },
+          !t.revoked ? $("button", { class: "danger", onclick: () => guard(null, async () => {
+            if (!(await askConfirm({ title: "Revoke this token?", message: "Clients using it stop working immediately. You can delete it afterwards.", danger: true, okLabel: "Revoke" }))) return;
+            await api("/tokens/" + t.id + "/revoke", { method: "POST" }); toast("Token revoked"); go("/access");
+          }) }, "Revoke") : null,
+          deleteTokenButton(t, () => go("/access"))))]);
   }
 
   async function profile() {
@@ -473,16 +780,55 @@
       $("div", { class: "card" }, $("h3", {}, "Active sessions"), sessions, $("div", { style: "margin-top:12px" }, $("button", { class: "ghost", onclick: async () => { await api("/auth/logout-all", { method: "POST" }); logout(); } }, "Log out everywhere")))]);
   }
 
+  // Edit one user: username, display name, email, active flag and a 2FA reset.
+  function editUser(u, after) {
+    const un = $("input", { value: u.username, autocomplete: "off" });
+    const dn = $("input", { value: u.display_name });
+    const em = $("input", { type: "email", value: u.email });
+    const act = $("input", { type: "checkbox", checked: !!u.is_active });
+    const r2fa = $("input", { type: "checkbox", checked: false, disabled: !u.twofa_enabled });
+    const out = $("div", { class: "inline" });
+    return openModal({
+      title: "Edit " + u.username,
+      content: $("div", {}, lf("Username", un, "Letters, digits, _ . -"), lf("Display name", dn), lf("Email", em, "Used for two-factor codes"),
+        $("label", { class: "chk" }, act, $("span", {}, "Account is active", $("small", { class: "hint" }, u.role === "superadmin" ? "The superadmin cannot be deactivated." : "An inactive user cannot sign in."))),
+        $("label", { class: "chk", style: "margin-top:12px" }, r2fa, $("span", {}, "Reset two-factor authentication", $("small", { class: "hint" }, u.twofa_enabled ? "Turns 2FA off and clears the backup codes; the user can enable it again." : "This user has not enabled 2FA."))),
+        out),
+      buttons: [
+        { label: "Cancel", kind: "ghost", value: false },
+        { label: "Save user", primary: true, onClick: (close) => {
+          const body = { username: un.value.trim(), display_name: dn.value, email: em.value, is_active: act.checked };
+          if (r2fa.checked && u.twofa_enabled) body.reset_2fa = true;
+          api("/admin/users/" + u.id, { method: "PATCH", body })
+            .then(() => { toast("User saved"); close(true); if (after) after(); })
+            .catch((e) => { out.replaceChildren($("div", { class: "err" }, e.message)); });
+          return false; // keep the modal open until the save succeeded
+        } },
+      ],
+    });
+  }
+
   async function adminUsers() {
     const f = { username: $("input", { placeholder: "letters, digits, _ . -", autocomplete: "off" }), display_name: $("input", { placeholder: "Full name" }), email: $("input", { type: "email", placeholder: "name@example.com" }) }; const pw = pwInput({ autocomplete: "new-password" });
     const lv = listView({
       path: "/admin/users", key: "users", head: ["User", "Name", "Email", "2FA", "Active", "Last login", "Actions"], empty: "No users found",
       cells: (u) => [u.username + (u.role === "superadmin" ? " (superadmin)" : ""), u.display_name, u.email, u.twofa_enabled ? "on" : "off", u.is_active ? badge("yes", "ok") : badge("no", "bad"), u.last_login ? fmt(u.last_login) : "never",
         $("div", { class: "row tight" },
-          $("button", { class: "ghost sm", onclick: () => guard(null, async () => { const p = prompt("New temporary password for " + u.username + " (min 8 characters):"); if (p) { await api("/admin/users/" + u.id, { method: "PATCH", body: { password: p } }); toast("Password reset"); } }) }, "Reset password"),
+          $("button", { class: "ghost sm", onclick: () => editUser(u, () => lv.reload()) }, "Edit"),
+          $("button", { class: "ghost sm", onclick: () => guard(null, async () => {
+            const p = await ask({ title: "Reset password for " + u.username, label: "New temporary password", type: "password", hint: "At least 8 characters. The user must change it at the next sign-in.", okLabel: "Reset password" });
+            if (p == null) return;
+            if (p.length < 8) throw new Error("the password must be at least 8 characters");
+            await api("/admin/users/" + u.id, { method: "PATCH", body: { password: p } });
+            toast("Password reset");
+          }) }, "Reset password"),
           u.twofa_enabled ? $("button", { class: "ghost sm", onclick: () => guard(null, async () => { await api("/admin/users/" + u.id, { method: "PATCH", body: { reset_2fa: true } }); toast("2FA reset"); lv.reload(); }) }, "Reset 2FA") : null,
           u.role !== "superadmin" ? [$("button", { class: "ghost sm", onclick: () => guard(null, async () => { await api("/admin/users/" + u.id, { method: "PATCH", body: { is_active: !u.is_active } }); lv.reload(); }) }, u.is_active ? "Deactivate" : "Activate"),
-            $("button", { class: "danger sm", onclick: () => guard(null, async () => { if (confirm("Delete " + u.username + "? Their memories move to you.")) { await api("/admin/users/" + u.id, { method: "DELETE" }); toast("User deleted"); lv.reload(); } }) }, "Delete")] : null)],
+            $("button", { class: "danger sm", onclick: () => guard(null, async () => {
+              if (await askConfirm({ title: "Delete " + u.username + "?", message: "The account is removed and their memory spaces move to you. This cannot be undone.", danger: true, okLabel: "Delete user" })) {
+                await api("/admin/users/" + u.id, { method: "DELETE" }); toast("User deleted"); lv.reload();
+              }
+            }) }, "Delete")] : null)],
       filters: [{ key: "q", type: "search", label: "Search users", placeholder: "Username, name or email" }, { key: "active", type: "select", label: "Status", options: [["", "All"], ["yes", "Active"], ["no", "Inactive"]] }, { key: "twofa", type: "select", label: "Two-factor", options: [["", "All"], ["on", "Enabled"], ["off", "Not enabled"]] }],
       sorts: [["created", "Created"], ["username", "Username"], ["last_login", "Last login"]], sort: "created", order: "asc", size: 25,
     });
@@ -517,7 +863,7 @@
     drawSmtp();
     shell("/superadmin/site-settings", "Site Settings", [
       $("div", { class: "card" }, $("h3", {}, "General"), $("div", { class: "cols" }, txt("site_name", "Site name", "Shown in the sidebar and browser title")), $("h3", {}, "Registration"), sel("register_enabled", "User self-registration", [["false", "Disabled (only the superadmin creates users)"], ["true", "Enabled (anyone can sign up as a user)"]], "Disabled is the safe default.")),
-      $("div", { class: "card" }, $("h3", {}, "Login & sessions"), $("div", { class: "cols" }, num("access_ttl", "Access token lifetime (seconds)", "Default 900 (15 minutes)"), num("refresh_ttl", "Refresh token lifetime (seconds)", "Default 604800 (7 days)"), num("max_login_failures", "Failed logins before a 5-minute lockout", "Default 5"))),
+      $("div", { class: "card" }, $("h3", {}, "Login & sessions"), $("div", { class: "cols" }, num("access_ttl", "Access token lifetime (seconds)", "Default 900 (15 minutes)"), num("refresh_ttl", "Refresh token lifetime (seconds)", "Default 604800 (7 days)"), num("max_login_failures", "Failed logins before a 5-minute lockout", "Default 5; counted per address and username"))),
       $("div", { class: "card" }, $("h3", {}, "Two-factor authentication"), twofa, smtp),
       $("button", { onclick: () => guard(null, async () => { await api("/admin/site-settings", { method: "PUT", body: { settings: collect() } }); S.cfg = await api("/public/config"); toast("Settings saved"); }) }, "Save settings")]);
   }
@@ -525,7 +871,7 @@
   async function systemSettings() {
     const d = await api("/admin/system-settings"); const S2 = d.settings; const vals = {};
     for (const k of Object.keys(S2)) vals[k] = S2[k].value != null ? S2[k].value : "";
-    const dbBox = $("div"), pw = pwInput({ placeholder: "Your superadmin password" }), copy = $("input", { type: "checkbox" }), locked = (k) => !!S2[k].locked;
+    const dbBox = $("div"), pw = pwInput({ placeholder: "Your superadmin password" }), copy = $("input", { type: "checkbox" }), locked = (k) => !!(S2[k] && S2[k].locked);
     const port = { postgresql: "5432", mysql: "3306" };
     function dbForm() {
       const eng = vals.db_engine || "sqlite"; const rows = [];
@@ -551,28 +897,59 @@
     const mode = $("select", {}, $("option", { value: "skip" }, "Skip rows that already exist"), $("option", { value: "overwrite" }, "Overwrite rows that already exist")); const report = $("div");
     const showReport = (r) => { const rows = Object.entries(r).filter(([k, v]) => v && typeof v === "object" && "inserted" in v).map(([k, v]) => [k, String(v.inserted), String(v.updated), String(v.skipped), (v.conflicts || []).join("; ") || "-"]); const mem = Object.entries(r.memories || {}).map(([sid, v]) => [sid.slice(0, 8), JSON.stringify(v)]);
       report.replaceChildren($("h4", {}, r.dry_run ? "Preview (nothing was changed)" : "Import finished"), table(["Table", "Inserted", "Updated", "Skipped", "Conflicts"], rows), mem.length ? table(["Memory space", "Result"], mem) : null); };
-    const doImport = (dry) => guard(null, async () => { if (!file.files[0]) throw new Error("choose a JSON file first"); const data = await readJson(file.files[0]); if (!dry && !confirm("Import into the current database (" + info.engine + ")?")) return; const r = await api("/admin/import", { method: "POST", body: { data, mode: mode.value, dry_run: dry, password: ipw.value } }); showReport(r.report); toast(dry ? "Preview ready" : "Import finished"); });
+    const doImport = (dry) => guard(null, async () => {
+      if (!file.files[0]) throw new Error("choose a JSON file first");
+      const data = await readJson(file.files[0]);
+      if (!dry && !(await askConfirm({ title: "Import into this database?", message: "The JSON file is written into the current database (" + info.engine + "). Rows are " + (mode.value === "overwrite" ? "overwritten" : "skipped") + " when they already exist.", danger: mode.value === "overwrite", okLabel: "Import" }))) return;
+      const r = await api("/admin/import", { method: "POST", body: { data, mode: mode.value, dry_run: dry, password: ipw.value } });
+      showReport(r.report); toast(dry ? "Preview ready" : "Import finished");
+    });
 
     // migrations table (bottom)
     const migRows = Object.entries(d.migrations).map(([name, m]) => [name, m.engine, m.target, (m.applied || []).join(", ") || "-", String(m.latest), m.pending && m.pending.length ? badge(m.pending.length + " pending", "warn") : badge("up to date", "ok")]);
     const other = Object.keys(S2).filter((k) => !k.startsWith("db_")); const g = {};
     const logSel = $("select", {}, ["debug", "info", "warning", "error"].map((o) => $("option", { value: o, selected: vals.log_level === o }, o))); g.log_level = logSel;
     g.token_default_days = $("input", { type: "number", min: 0, value: vals.token_default_days, disabled: locked("token_default_days") }); g.cors_origins = $("input", { value: vals.cors_origins, placeholder: "https://app.example.com, https://other.example.com", disabled: locked("cors_origins") });
+    g.export_max_mb = $("input", { type: "number", min: 1, value: vals.export_max_mb || (d.limits && d.limits.export_max_mb) || 100, disabled: locked("export_max_mb") });
+    g.allow_token_reveal = $("input", { type: "checkbox", checked: (vals.allow_token_reveal || "true") !== "false", disabled: locked("allow_token_reveal") });
     shell("/superadmin/system-settings", "System Settings", [
       $("div", { class: "card" }, $("h3", {}, "Database"), $("p", { class: "mut", style: "margin-top:-6px" }, "Active: " + info.target + (info.fallback_reason ? " - FALLBACK because: " + info.fallback_reason : "") + ". Memory content always stays in per-space SQLite files in " + d.data_dir + "; this database holds users, spaces, tokens, settings and audit."),
         lf("Database type", engineSel, "Pick where the application data lives. Only the fields for the chosen type are shown."), dbBox,
         $("div", { class: "row" }, $("button", { class: "ghost", onclick: () => guard(null, async () => { const r = await api("/admin/system-settings/test", { method: "POST", body: dbVals() }); toast("Connected: " + r.version + " (can create tables: " + r.can_create_tables + ")"); }) }, "Test connection")),
         $("label", { class: "chk", style: "margin-top:14px" }, copy, $("span", {}, "Copy the current data into the new database", $("small", { class: "hint" }, "The target must be empty. Leave unticked to start with the data that is already in the target."))),
-        $("div", { class: "cols", style: "margin-top:10px" }, lf("Confirm with your password", pw._wrap), $("div", { class: "fld", style: "align-self:end" }, $("button", { class: "danger", onclick: () => guard(null, async () => { if (!confirm("Switch the application database now? The old one is kept untouched.")) return; const r = await api("/admin/system-settings/apply", { method: "POST", body: { ...dbVals(), password: pw.value, copy_data: copy.checked } }); toast("Now using " + r.target + (r.copied ? " (data copied)" : r.seeded ? " (new empty database; superadmin recreated)" : "")); setTimeout(systemSettings, 900); }) }, "Save and apply")))),
+        $("div", { class: "cols", style: "margin-top:10px" }, lf("Confirm with your password", pw._wrap), $("div", { class: "fld", style: "align-self:end" }, $("button", { class: "danger", onclick: () => guard(null, async () => {
+          if (!(await askConfirm({ title: "Switch the database now?", message: "The application starts using the selected database. The old one is kept untouched, so you can switch back.", danger: true, okLabel: "Switch database" }))) return;
+          const r = await api("/admin/system-settings/apply", { method: "POST", body: { ...dbVals(), password: pw.value, copy_data: copy.checked } });
+          toast("Now using " + r.target + (r.copied ? " (data copied)" : r.seeded ? " (new empty database; superadmin recreated)" : ""));
+          setTimeout(systemSettings, 900);
+        }) }, "Save and apply")))),
       $("div", { class: "card" }, $("h3", {}, "Other variables"), $("p", { class: "mut", style: "margin-top:-6px" }, "Stored in system.db and applied live - no restart needed."),
-        $("div", { class: "cols" }, lf("Log level", logSel), lf("Default token lifetime (days)", g.token_default_days, "Used as the default when creating API tokens"), lf("Allowed CORS origins", g.cors_origins, "Comma separated; empty = same origin only")),
-        $("div", { class: "row" }, $("button", { onclick: () => guard(null, async () => { await api("/admin/system-settings", { method: "PUT", body: { settings: Object.fromEntries(Object.entries(g).filter(([, el]) => !el.disabled).map(([k, el]) => [k, el.value])) } }); toast("Saved"); }) }, "Save"),
-          $("button", { class: "danger", onclick: () => guard(null, async () => { if (confirm("Rotating the JWT secret signs everyone out.")) { await api("/admin/system-settings/rotate-jwt", { method: "POST" }); logout(); } }) }, "Rotate JWT secret"))),
+        $("div", { class: "cols" },
+          lf("Log level", logSel, "Applied immediately to the server logger; no restart needed."),
+          lf("Default token lifetime (days)", g.token_default_days, "Used as the default when creating API tokens"),
+          lf("Allowed CORS origins", g.cors_origins, "Comma separated; empty = same origin only. Read on every request, so a change applies at once."),
+          lf("Export max MB", g.export_max_mb, "Largest JSON export or import allowed, in megabytes. Default " + (d.limits ? d.limits.export_max_mb : 100) + "."),
+          $("div", { class: "fld" }, $("label", {}, "Allow revealing API tokens"),
+            $("label", { class: "chk" }, g.allow_token_reveal, $("span", {}, "Users may show a token's key again with their account password")),
+            $("small", { class: "hint" }, "Trade-off: to show a key again the plaintext is stored encrypted with the instance key. Someone who copies both the database and the key file could read it. When off, only the hash is kept and a token can only be regenerated."))),
+        d.limits ? $("p", { class: "mut", style: "margin:4px 0 0;font-size:12px" }, "Active limit: exports and imports are capped at " + d.limits.export_max_mb + " MB.") : null,
+        $("div", { class: "row", style: "margin-top:12px" }, $("button", { onclick: () => guard(null, async () => {
+          const settings = Object.fromEntries(Object.entries(g).filter(([, el]) => !el.disabled).map(([k, el]) => [k, el.type === "checkbox" ? String(el.checked) : el.value]));
+          const r = await api("/admin/system-settings", { method: "PUT", body: { settings } });
+          if (r && r.limits) d.limits = r.limits;
+          toast("Saved");
+        }) }, "Save"),
+          $("button", { class: "danger", onclick: () => guard(null, async () => {
+            if (await askConfirm({ title: "Rotate the JWT secret?", message: "Every signed-in user, including you, is signed out and must log in again.", danger: true, okLabel: "Rotate secret" })) {
+              await api("/admin/system-settings/rotate-jwt", { method: "POST" }); logout();
+            }
+          }) }, "Rotate JWT secret"))),
       $("div", { class: "card" }, $("h3", {}, "Backup, export and import (JSON)"), $("p", { class: "mut", style: "margin-top:-6px" }, "One engine-neutral JSON file works across SQLite, PostgreSQL and MySQL: export from one, switch the database above, import into the other."),
         $("h4", {}, "Export"), incBox, $("div", { class: "cols" }, lf("Confirm with your password", xpw._wrap)),
         $("button", { onclick: () => guard(null, async () => { const include = Object.entries(inc).filter(([, c]) => c.checked).map(([k]) => k); const nm = await download("/admin/export", { method: "POST", body: { include, password: xpw.value } }, "brainmemory-export.json"); toast("Exported " + nm); }) }, "Download JSON export"),
         $("h4", { style: "margin-top:22px" }, "Import into the current database (" + info.engine + ")"),
         $("div", { class: "cols" }, lf("Export file", file), lf("If a row already exists", mode), lf("Confirm with your password", ipw._wrap, "Not needed for a preview")),
+        $("p", { class: "mut", style: "margin:0 0 10px;font-size:12px" }, "A file larger than " + (d.limits ? d.limits.export_max_mb : 100) + " MB is rejected; raise \"Export max MB\" above if you need bigger files."),
         $("div", { class: "row" }, $("button", { class: "ghost", onclick: () => doImport(true) }, "Preview (dry run)"), $("button", { onclick: () => doImport(false) }, "Import")), report),
       $("div", { class: "card" }, $("h3", {}, "Migrations"), $("p", { class: "mut", style: "margin-top:-6px" }, "Schema changes are applied automatically at startup. You can also run any pending migrations now."),
         table(["Database", "Engine", "Target", "Applied", "Latest", "Status"], migRows),

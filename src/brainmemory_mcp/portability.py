@@ -30,7 +30,7 @@ COLS: dict[str, tuple[str, ...]] = {
     "space_members": ("space_id", "user_id", "role"),
     "api_tokens": (
         "id", "name", "token_hash", "prefix", "owner_id", "expires_at", "last_used",
-        "revoked", "created_at",
+        "revoked", "created_at", "token_enc", "token_last4", "regenerated_at",
     ),
     "token_spaces": ("token_id", "space_id", "access"),
     "site_settings": ("skey", "svalue"),

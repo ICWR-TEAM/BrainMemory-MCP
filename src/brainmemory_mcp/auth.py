@@ -38,11 +38,23 @@ def verify_password(password: str, stored: str | None) -> bool:
     except Exception:
         return False
 
+# Passwords so common that they are refused outright (case-insensitive).
+COMMON_PASSWORDS = frozenset(
+    {
+        "password", "password1", "12345678", "123456789", "qwerty123", "iloveyou",
+        "admin123", "letmein1", "welcome1", "abcdefgh", "11111111", "monkey123",
+    }
+)
 
 def validate_password_strength(password: str) -> str | None:
-    """Only a minimum length is enforced (no upper-case / digit requirement)."""
+    """Minimum 8 characters and not one of the most common passwords.
+
+    No upper-case / digit requirement (deliberate: length beats composition).
+    """
     if len(password) < 8:
         return "password must be at least 8 characters"
+    if password.strip().lower() in COMMON_PASSWORDS:
+        return "choose a less common password"
     return None
 
 
@@ -158,12 +170,22 @@ def decrypt_secret(stored: str, data_dir: Path) -> str:
 class RateLimiter:
     """In-memory sliding-window limiter keyed by string."""
 
+    MAX_KEYS = 10_000
+
     def __init__(self) -> None:
         self._hits: dict[str, list[float]] = {}
+
+    def _prune(self, now: float) -> None:
+        """Drop expired keys so unauthenticated traffic cannot grow the dict."""
+        if len(self._hits) <= self.MAX_KEYS:
+            return
+        for key in [k for k, v in self._hits.items() if not v or now - v[-1] > 3600]:
+            del self._hits[key]
 
     def hit(self, key: str, limit: int, window: int) -> bool:
         """Record a hit; return False when over ``limit`` within ``window`` s."""
         now = time.time()
+        self._prune(now)
         hits = [t for t in self._hits.get(key, []) if now - t < window]
         if len(hits) >= limit:
             self._hits[key] = hits
