@@ -289,7 +289,7 @@ changed at first login. There is exactly one superadmin.
 
 ### Dashboard
 
-Black & white UI, hash routing (`/#/memory/{id}`, `/#/access/{id}`, ...), JWT login
+Polished black (`#000`) & white UI that is fully responsive, with a show/hide sidebar toggle (collapsible on desktop and remembered; slide-in drawer on mobile), hash routing (`/#/memory/{id}`, `/#/access/{id}`, ...), JWT login
 (short-lived access token + rotating refresh cookie), two roles (**superadmin**, **user**).
 
 - **Memory** – create isolated *memory spaces*; share a space with other users by
@@ -305,6 +305,8 @@ Black & white UI, hash routing (`/#/memory/{id}`, `/#/access/{id}`, ...), JWT lo
 | ![Memory list](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/03-memory-list.png) | ![Browse](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/04-memory-browse.png) |
 | ![Graph](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/05-memory-graph.png) | ![Access](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/06-access.png) |
 | ![Users](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/07-users.png) | ![Site settings](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/08-site-settings.png) |
+| ![System settings](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/09-system-settings.png) | ![Sidebar hidden](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/10-sidebar-hidden.png) |
+| ![Mobile](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/11-mobile.png) | ![Mobile menu](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/12-mobile-menu.png) |
 
 Databases are created and migrated automatically on first start. Use HTTPS through a
 reverse proxy when exposing the server.

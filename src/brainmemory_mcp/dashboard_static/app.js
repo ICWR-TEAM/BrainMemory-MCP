@@ -50,18 +50,30 @@
   const NAV = [["/", "Overview"], ["/memory", "Memory"], ["/access", "Access"], ["/profile", "Profile"]];
   const ADMIN = [["/superadmin/users", "User Management"], ["/superadmin/site-settings", "Site Settings"], ["/superadmin/system-settings", "System Settings"], ["/superadmin/audit", "Audit Log"]];
 
+  const logo = () => $("div", { class: "logo" }, "B");
+  const isMobile = () => window.matchMedia("(max-width:900px)").matches;
+  function toggleSide() {
+    if (isMobile()) document.body.classList.toggle("side-open");
+    else localStorage.setItem("bm_side", document.body.classList.toggle("side-hidden") ? "hidden" : "shown");
+    const b = document.getElementById("burger"); if (b) b.setAttribute("aria-expanded", String(isMobile() ? document.body.classList.contains("side-open") : !document.body.classList.contains("side-hidden")));
+  }
+  function closeSide() { document.body.classList.remove("side-open"); }
   function shell(path, title, content) {
-    const link = ([p, t], cls) => $("a", { href: "#" + p, class: (path === p || (p !== "/" && path.startsWith(p + "/")) ? "on " : "") + (cls || "") }, t);
+    closeSide();
+    const link = ([p, t], cls) => $("a", { href: "#" + p, class: (path === p || (p !== "/" && path.startsWith(p + "/")) ? "on " : "") + (cls || ""), onclick: closeSide }, t);
+    const open = path.startsWith("/superadmin");
     const admin = isAdmin() ? [
-      $("a", { href: "#", onclick: (e) => { e.preventDefault(); const d = document.getElementById("adm"); d.hidden = !d.hidden; } }, "Superadmin ▾"),
-      $("div", { id: "adm", hidden: !path.startsWith("/superadmin") }, ADMIN.map((x) => link(x, "sub"))),
+      $("a", { href: "#", class: "group" + (open ? " open" : ""), onclick: (e) => { e.preventDefault(); const d = document.getElementById("adm"); d.hidden = !d.hidden; e.currentTarget.classList.toggle("open", !d.hidden); } }, "Superadmin"),
+      $("div", { id: "adm", class: "sub-wrap", hidden: !open }, ADMIN.map((x) => link(x, "sub"))),
     ] : [];
-    const side = $("nav", { class: "side" }, $("h1", {}, S.cfg.site_name || "BrainMemory"), NAV.map((x) => link(x)), admin,
-      $("div", { class: "row", style: "margin:16px 8px 0" },
-        $("button", { class: "ghost sm", onclick: toggleTheme }, "Theme"),
-        $("button", { class: "ghost sm", onclick: logout }, "Logout")),
-      $("div", { class: "mut", style: "margin:10px 8px;font-size:12px" }, S.user.username + " (" + S.user.role + ")"));
-    root.replaceChildren($("div", { class: "layout" }, side, $("main", { class: "main" }, $("div", { class: "top" }, $("h2", {}, title)), content)));
+    const side = $("aside", { class: "side", id: "side" }, $("div", { class: "brand" }, logo(), S.cfg.site_name || "BrainMemory"),
+      $("nav", { class: "nav" }, NAV.map((x) => link(x)), admin),
+      $("div", { class: "side-foot" },
+        $("div", { class: "who" }, $("div", { class: "avatar" }, (S.user.username || "?").slice(0, 1)), $("div", {}, $("b", {}, S.user.display_name || S.user.username), $("span", {}, S.user.role))),
+        $("div", { class: "row" }, $("button", { class: "ghost sm", onclick: toggleTheme }, "Theme"), $("button", { class: "ghost sm", onclick: logout }, "Logout"))));
+    const burger = $("button", { class: "burger ghost", id: "burger", "aria-label": "Toggle sidebar", "aria-expanded": String(!document.body.classList.contains("side-hidden")), onclick: toggleSide }, $("i"));
+    root.replaceChildren($("div", { class: "layout" }, side, $("div", { class: "backdrop", onclick: closeSide }),
+      $("main", { class: "main" }, $("div", { class: "topbar" }, burger, $("h2", {}, title)), $("div", { class: "content" }, content))));
   }
   function toggleTheme() { const l = document.body.classList.toggle("light"); localStorage.setItem("bm_theme", l ? "light" : "dark"); }
   async function logout() { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }); S.token = null; S.user = null; go("/login"); }
@@ -82,12 +94,12 @@
     }
     function twofa(tok) {
       const code = $("input", { placeholder: "Code from your email or a backup code" });
-      root.replaceChildren($("div", { class: "login" }, $("h2", {}, "Two-factor code"), code, $("div", { style: "margin-top:10px" }, $("button", { onclick: () => guard(out, async () => {
+      root.replaceChildren($("div", { class: "login" }, logo(), $("h2", {}, "Two-factor code"), code, $("div", { style: "margin-top:10px" }, $("button", { onclick: () => guard(out, async () => {
         const d = await api("/auth/2fa/verify", { method: "POST", body: { twofa_token: tok, code: code.value } });
         S.token = d.access_token; S.user = d.user; go("/");
       }) }, "Verify")), out));
     }
-    root.replaceChildren($("div", { class: "login" }, $("h2", {}, S.cfg.site_name || "BrainMemory"), field("Username", u), field("Password", p),
+    root.replaceChildren($("div", { class: "login" }, logo(), $("h2", {}, S.cfg.site_name || "BrainMemory"), field("Username", u), field("Password", p),
       $("div", { style: "margin-top:14px" }, $("button", { onclick: submit }, "Sign in")), out,
       S.cfg.register_enabled ? $("p", { class: "mut" }, "No account? ", $("a", { href: "#/register" }, "Register")) : null));
     p.addEventListener("keydown", (e) => e.key === "Enter" && submit());
@@ -95,7 +107,7 @@
   function register() {
     if (!S.cfg.register_enabled) return go("/login");
     const out = $("div"); const f = {}; for (const k of ["username", "password", "email", "display_name"]) f[k] = $("input", { type: k === "password" ? "password" : "text" });
-    root.replaceChildren($("div", { class: "login" }, $("h2", {}, "Register"), field("Username", f.username), field("Display name", f.display_name), field("Email", f.email), field("Password", f.password),
+    root.replaceChildren($("div", { class: "login" }, logo(), $("h2", {}, "Register"), field("Username", f.username), field("Display name", f.display_name), field("Email", f.email), field("Password", f.password),
       $("div", { style: "margin-top:14px" }, $("button", { onclick: () => guard(out, async () => {
         await api("/auth/register", { method: "POST", body: Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.value])) }); msg(out, "Account created. You can sign in now.");
       }) }, "Create account")), out, $("p", {}, $("a", { href: "#/login" }, "Back to sign in"))));
@@ -287,6 +299,9 @@
   }
   (async () => {
     if (localStorage.getItem("bm_theme") === "light") document.body.classList.add("light");
+    if (localStorage.getItem("bm_side") === "hidden") document.body.classList.add("side-hidden");
+    document.addEventListener("keydown", (e) => e.key === "Escape" && closeSide());
+    window.addEventListener("resize", () => { if (!isMobile()) closeSide(); });
     try { S.cfg = await (await fetch("/api/public/config")).json(); } catch (_) {}
     document.title = S.cfg.site_name || "BrainMemory";
     window.addEventListener("hashchange", router); router();
