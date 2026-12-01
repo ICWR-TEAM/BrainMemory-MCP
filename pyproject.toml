@@ -54,7 +54,7 @@ version = { attr = "brainmemory_mcp.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-brainmemory_mcp = ["templates/*.html"]
+brainmemory_mcp = ["templates/*.html", "dashboard_static/*"]
 
 [tool.ruff]
 line-length = 100

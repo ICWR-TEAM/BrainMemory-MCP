@@ -1,0 +1,13 @@
+services:
+  brainmemory:
+    build: .
+    image: brainmemory-mcp:latest
+    container_name: brainmemory
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      BRAINMEMORY_ADMIN_PASSWORD: ${BRAINMEMORY_ADMIN_PASSWORD:-}
+      BRAINMEMORY_SECRET_KEY: ${BRAINMEMORY_SECRET_KEY:-}
+    volumes:
+      - ./data:/data

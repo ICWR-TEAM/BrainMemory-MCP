@@ -1,0 +1,1059 @@
+"""Dashboard backend: JWT login, optional email 2FA, users, spaces, tokens,
+site/system settings and the static single-page UI (hash routing)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import smtplib
+import ssl
+import time
+from collections.abc import Awaitable, Callable
+from email.message import EmailMessage
+from functools import wraps
+from pathlib import Path
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from starlette.routing import Route
+
+from . import __version__
+from .appdb import (
+    DEFAULT_SPACE_ID,
+    SITE_DEFAULTS,
+    SITE_SECRETS,
+    SYSTEM_DEFAULTS,
+    AppDB,
+    migration_status,
+    new_id,
+    utcnow,
+)
+from .auth import (
+    RateLimiter,
+    hash_password,
+    jwt_decode,
+    jwt_encode,
+    new_api_token,
+    new_backup_codes,
+    new_otp,
+    sha256,
+    validate_password_strength,
+    verify_password,
+)
+from .spaces import SpaceManager
+
+STATIC_DIR = Path(__file__).parent / "dashboard_static"
+COOKIE = "bm_refresh"
+OTP_TTL = 600
+SUPPORTED_ENGINES = {"sqlite"}
+
+
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+
+def _public_user(u: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": u["id"],
+        "username": u["username"],
+        "display_name": u["display_name"],
+        "email": u["email"],
+        "email_verified": bool(u["email_verified"]),
+        "twofa_enabled": bool(u["twofa_enabled"]),
+        "role": u["role"],
+        "is_active": bool(u["is_active"]),
+        "must_change_password": bool(u["must_change_password"]),
+        "created_at": u["created_at"],
+        "last_login": u["last_login"],
+    }
+
+
+class Dashboard:
+    def __init__(self, db: AppDB, spaces: SpaceManager) -> None:
+        self.db = db
+        self.spaces = spaces
+        self.limiter = RateLimiter()
+
+    # ------------------------------------------------------------- helpers #
+    @property
+    def secret(self) -> str:
+        return self.db.system.jwt_secret()
+
+    def _check_origin(self, request: Request) -> None:
+        origin = request.headers.get("origin")
+        if origin and origin.split("://", 1)[-1] != request.headers.get("host", ""):
+            raise ApiError("cross-origin request rejected", 403)
+
+    def _user_from(self, request: Request) -> dict[str, Any]:
+        auth = request.headers.get("authorization", "")
+        scheme, _, token = auth.partition(" ")
+        claims = jwt_decode(token, self.secret, "access") if scheme.lower() == "bearer" else None
+        if not claims:
+            raise ApiError("not authenticated", 401)
+        user = self.db.one("SELECT * FROM users WHERE id=?", (claims["sub"],))
+        if not user or not user["is_active"]:
+            raise ApiError("not authenticated", 401)
+        return user
+
+    def _send_mail(self, to: str, subject: str, body: str) -> None:
+        host = self.db.site_get("smtp_host")
+        if not host:
+            raise ApiError("SMTP is not configured", 400)
+        msg = EmailMessage()
+        msg["From"] = f"{self.db.site_get('smtp_from_name')} <{self.db.site_get('smtp_from_address')}>"
+        msg["To"] = to
+        msg["Subject"] = subject
+        msg.set_content(body)
+        port = self.db.site_int("smtp_port")
+        security = self.db.site_get("smtp_security")
+        try:
+            if security == "ssl":
+                client: smtplib.SMTP = smtplib.SMTP_SSL(
+                    host, port, timeout=15, context=ssl.create_default_context()
+                )
+            else:
+                client = smtplib.SMTP(host, port, timeout=15)
+                if security == "starttls":
+                    client.starttls(context=ssl.create_default_context())
+            with client:
+                if self.db.site_get("smtp_username"):
+                    client.login(self.db.site_get("smtp_username"), self.db.site_get("smtp_password"))
+                client.send_message(msg)
+        except (OSError, smtplib.SMTPException) as exc:
+            raise ApiError(f"could not send email: {exc}", 502) from exc
+
+    # ------------------------------------------------------- token issuing #
+    def _issue(self, user: dict[str, Any], request: Request, family: str | None = None) -> Response:
+        refresh = secrets.token_urlsafe(32)
+        ttl = self.db.site_int("refresh_ttl")
+        rid = new_id()
+        self.db.execute(
+            "INSERT INTO refresh_tokens(id,user_id,token_hash,family,expires_at,ip,user_agent,"
+            "created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                rid, user["id"], sha256(refresh), family or new_id(), time.time() + ttl,
+                _ip(request), request.headers.get("user-agent", "")[:200], utcnow(),
+            ),
+        )
+        access_ttl = self.db.site_int("access_ttl")
+        access = jwt_encode({"sub": user["id"], "role": user["role"]}, self.secret, access_ttl)
+        self.db.execute("UPDATE users SET last_login=? WHERE id=?", (utcnow(), user["id"]))
+        resp = JSONResponse(
+            {
+                "access_token": access,
+                "expires_in": access_ttl,
+                "user": _public_user(user),
+                "must_change_password": bool(user["must_change_password"]),
+            }
+        )
+        resp.set_cookie(
+            COOKIE, refresh, max_age=ttl, httponly=True, samesite="strict",
+            secure=request.url.scheme == "https", path="/api/auth",
+        )
+        return resp
+
+    # ------------------------------------------------------------------ 2FA #
+    def _create_code(self, user: dict[str, Any], purpose: str, email: str) -> None:
+        now = time.time()
+        recent = self.db.query(
+            "SELECT created_at FROM twofa_codes WHERE user_id=? ORDER BY created_at DESC LIMIT 10",
+            (user["id"],),
+        )
+        if recent and now - recent[0]["created_at"] < 60:
+            raise ApiError("please wait 60 seconds before requesting another code", 429)
+        if len([r for r in recent if now - r["created_at"] < 3600]) >= 8:
+            raise ApiError("too many codes requested; try again later", 429)
+        code = new_otp()
+        self.db.execute(
+            "UPDATE twofa_codes SET used_at=? WHERE user_id=? AND purpose=? AND used_at IS NULL",
+            (utcnow(), user["id"], purpose),
+        )
+        self.db.execute(
+            "INSERT INTO twofa_codes(id,user_id,code_hash,purpose,email,expires_at,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (new_id(), user["id"], sha256(f"{user['id']}:{code}"), purpose, email, now + OTP_TTL, now),
+        )
+        self._send_mail(
+            email,
+            f"{self.db.site_get('site_name')} verification code",
+            f"Your verification code is {code}. It expires in {OTP_TTL // 60} minutes.\n"
+            "If you did not request it, ignore this email.",
+        )
+
+    def _check_code(self, user: dict[str, Any], purpose: str, code: str) -> dict[str, Any]:
+        """Validate an OTP; returns the code row. Raises ApiError otherwise."""
+        row = self.db.one(
+            "SELECT * FROM twofa_codes WHERE user_id=? AND purpose=? AND used_at IS NULL "
+            "ORDER BY created_at DESC LIMIT 1",
+            (user["id"], purpose),
+        )
+        if not row or row["expires_at"] < time.time():
+            raise ApiError("invalid or expired code", 400)
+        if row["attempts"] >= 5:
+            self.db.execute("UPDATE twofa_codes SET used_at=? WHERE id=?", (utcnow(), row["id"]))
+            raise ApiError("too many attempts; request a new code", 429)
+        self.db.execute("UPDATE twofa_codes SET attempts=attempts+1 WHERE id=?", (row["id"],))
+        import hmac
+
+        if not hmac.compare_digest(row["code_hash"], sha256(f"{user['id']}:{code.strip()}")):
+            raise ApiError("invalid or expired code", 400)
+        self.db.execute("UPDATE twofa_codes SET used_at=? WHERE id=?", (utcnow(), row["id"]))
+        return row
+
+    def _use_backup_code(self, user: dict[str, Any], code: str) -> bool:
+        hashes = [h for h in user["twofa_backup_codes"].split(",") if h]
+        digest = sha256(code.strip().lower())
+        if digest in hashes:
+            hashes.remove(digest)
+            self.db.execute(
+                "UPDATE users SET twofa_backup_codes=? WHERE id=?", (",".join(hashes), user["id"])
+            )
+            return True
+        return False
+
+    # ---------------------------------------------------------- permissions #
+    def _space_or_404(self, ref: str) -> dict[str, Any]:
+        space = self.db.find_space(ref)
+        if not space:
+            raise ApiError("space not found", 404)
+        return space
+
+    def _role(self, space: dict[str, Any], user: dict[str, Any]) -> str:
+        role = self.db.space_role(space["id"], user)
+        if role is None:
+            raise ApiError("space not found", 404)  # do not reveal existence
+        return role
+
+    def _owner(self, space: dict[str, Any], user: dict[str, Any]) -> None:
+        if self._role(space, user) != "owner":
+            raise ApiError("only the owner can do this", 403)
+
+
+def _json(data: Any, status: int = 200) -> JSONResponse:
+    return JSONResponse(data, status_code=status)
+
+
+Handler = Callable[[Dashboard, Request, dict[str, Any] | None, dict[str, Any]], Awaitable[Response]]
+
+
+def route(
+    path: str, methods: list[str], *, auth: bool = True, admin: bool = False, allow_pending: bool = False
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Mark a Dashboard coroutine method as an API route."""
+
+    def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
+        fn._route = (path, methods, auth, admin, allow_pending)  # type: ignore[attr-defined]
+        return fn
+
+    return deco
+
+
+def build_app(db: AppDB, spaces: SpaceManager) -> Starlette:
+    d = Dashboard(db, spaces)
+    api = ApiRoutes(d)
+    routes: list[Route] = []
+
+    def wrap(fn: Callable[..., Any], auth: bool, admin: bool, pending: bool) -> Callable[..., Any]:
+        @wraps(fn)
+        async def endpoint(request: Request) -> Response:
+            try:
+                user = None
+                if auth:
+                    user = d._user_from(request)
+                    if admin and user["role"] != "superadmin":
+                        raise ApiError("forbidden", 403)
+                    if user["must_change_password"] and not pending:
+                        raise ApiError("password change required", 403)
+                body: dict[str, Any] = {}
+                if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                    raw = await request.body()
+                    if raw:
+                        try:
+                            parsed = json.loads(raw)
+                        except ValueError as exc:
+                            raise ApiError("invalid JSON body") from exc
+                        if not isinstance(parsed, dict):
+                            raise ApiError("JSON body must be an object")
+                        body = parsed
+                return await fn(request, user, body)
+            except ApiError as exc:
+                return _json({"error": exc.message}, exc.status)
+            except (ValueError, PermissionError) as exc:
+                return _json({"error": str(exc)}, 400)
+
+        return endpoint
+
+    for name in dir(api):
+        fn = getattr(api, name)
+        meta = getattr(fn, "_route", None)
+        if meta:
+            path, methods, auth, admin, pending = meta
+            routes.append(Route("/api" + path, wrap(fn, auth, admin, pending), methods=methods))
+
+    async def root(request: Request) -> Response:
+        return RedirectResponse("/dashboard/", status_code=302)
+
+    async def healthz(request: Request) -> Response:
+        return _json({"status": "ok", "version": __version__})
+
+    async def static(request: Request) -> Response:
+        rel = request.path_params.get("path") or "index.html"
+        target = (STATIC_DIR / rel).resolve()
+        if STATIC_DIR.resolve() not in target.parents or not target.is_file():
+            target = STATIC_DIR / "index.html"
+        resp = FileResponse(target)
+        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "frame-src 'self'; frame-ancestors 'none'"
+        )
+        return resp
+
+    routes += [
+        Route("/", root),
+        Route("/healthz", healthz),
+        Route("/dashboard", lambda r: RedirectResponse("/dashboard/", status_code=302)),
+        Route("/dashboard/", static),
+        Route("/dashboard/{path:path}", static),
+    ]
+    return Starlette(routes=routes)
+
+
+# =========================================================================== #
+class ApiRoutes:
+    """All JSON endpoints. Each ``@route`` method is ``(request, user, body)``."""
+
+    def __init__(self, d: Dashboard) -> None:
+        self.d = d
+        self.db = d.db
+
+    # -------------------------------------------------------------- public #
+    @route("/public/config", ["GET"], auth=False)
+    async def public_config(self, request, user, body):
+        return _json(
+            {
+                "site_name": self.db.site_get("site_name"),
+                "default_theme": self.db.site_get("default_theme"),
+                "register_enabled": self.db.site_bool("register_enabled"),
+                "twofa_enabled": self.db.site_bool("twofa_enabled"),
+                "version": __version__,
+            }
+        )
+
+    # ---------------------------------------------------------------- auth #
+    @route("/auth/login", ["POST"], auth=False)
+    async def login(self, request, user, body):
+        username = str(body.get("username", "")).strip()
+        password = str(body.get("password", ""))
+        ip = _ip(request)
+        if not self.d.limiter.hit(f"login:{ip}", 30, 300):
+            raise ApiError("too many login attempts", 429)
+        u = self.db.one("SELECT * FROM users WHERE username=?", (username,))
+        if u and u["locked_until"] > time.time():
+            raise ApiError("account temporarily locked; try again later", 429)
+        if not u or not u["is_active"] or not verify_password(password, u["password_hash"]):
+            if u:
+                fails = u["failed_logins"] + 1
+                locked = time.time() + 300 if fails >= self.db.site_int("max_login_failures") else 0
+                self.db.execute(
+                    "UPDATE users SET failed_logins=?, locked_until=? WHERE id=?",
+                    (0 if locked else fails, locked, u["id"]),
+                )
+            self.db.audit(username, "login_failed", ip=ip)
+            raise ApiError("invalid username or password", 401)
+        self.db.execute("UPDATE users SET failed_logins=0, locked_until=0 WHERE id=?", (u["id"],))
+        if u["twofa_enabled"] and self.db.site_bool("twofa_enabled"):
+            await asyncio.to_thread(self.d._create_code, u, "login", u["email"])
+            tmp = jwt_encode({"sub": u["id"]}, self.d.secret, 300, typ="2fa")
+            return _json({"twofa_required": True, "twofa_token": tmp})
+        self.db.audit(u["username"], "login", ip=ip)
+        return self.d._issue(u, request)
+
+    @route("/auth/2fa/verify", ["POST"], auth=False)
+    async def twofa_verify(self, request, user, body):
+        claims = jwt_decode(str(body.get("twofa_token", "")), self.d.secret, "2fa")
+        if not claims:
+            raise ApiError("2FA session expired; log in again", 401)
+        if not self.d.limiter.hit(f"2fa:{claims['sub']}", 10, 600):
+            raise ApiError("too many attempts", 429)
+        u = self.db.one("SELECT * FROM users WHERE id=?", (claims["sub"],))
+        if not u or not u["is_active"]:
+            raise ApiError("not authenticated", 401)
+        code = str(body.get("code", ""))
+        if not self.d._use_backup_code(u, code):
+            self.d._check_code(u, "login", code)
+        self.db.audit(u["username"], "login_2fa", ip=_ip(request))
+        return self.d._issue(u, request)
+
+    @route("/auth/register", ["POST"], auth=False)
+    async def register(self, request, user, body):
+        if not self.db.site_bool("register_enabled"):
+            raise ApiError("registration is disabled", 403)
+        if not self.d.limiter.hit(f"reg:{_ip(request)}", 5, 3600):
+            raise ApiError("too many registrations", 429)
+        username = str(body.get("username", "")).strip()
+        self._validate_username(username)
+        password = str(body.get("password", ""))
+        problem = validate_password_strength(password)
+        if problem:
+            raise ApiError(problem)
+        self._ensure_username_free(username)
+        uid = new_id()
+        self.db.execute(
+            "INSERT INTO users(id,username,password_hash,display_name,email,role,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (uid, username, hash_password(password), str(body.get("display_name", "")),
+             str(body.get("email", "")), "user", utcnow()),
+        )
+        self.db.audit(username, "register", ip=_ip(request))
+        return _json({"status": "ok"}, 201)
+
+    @route("/auth/refresh", ["POST"], auth=False)
+    async def refresh(self, request, user, body):
+        self.d._check_origin(request)
+        token = request.cookies.get(COOKIE, "")
+        row = self.db.one("SELECT * FROM refresh_tokens WHERE token_hash=?", (sha256(token),)) if token else None
+        if not row:
+            raise ApiError("not authenticated", 401)
+        if row["revoked"]:  # reuse of a rotated token => revoke the whole family
+            self.db.execute("UPDATE refresh_tokens SET revoked=1 WHERE family=?", (row["family"],))
+            self.db.audit(row["user_id"], "refresh_reuse_detected", ip=_ip(request))
+            raise ApiError("not authenticated", 401)
+        u = self.db.one("SELECT * FROM users WHERE id=?", (row["user_id"],))
+        if row["expires_at"] < time.time() or not u or not u["is_active"]:
+            raise ApiError("not authenticated", 401)
+        self.db.execute("UPDATE refresh_tokens SET revoked=1 WHERE id=?", (row["id"],))
+        return self.d._issue(u, request, family=row["family"])
+
+    @route("/auth/logout", ["POST"], auth=False)
+    async def logout(self, request, user, body):
+        self.d._check_origin(request)
+        token = request.cookies.get(COOKIE, "")
+        if token:
+            self.db.execute("UPDATE refresh_tokens SET revoked=1 WHERE token_hash=?", (sha256(token),))
+        resp = _json({"status": "ok"})
+        resp.delete_cookie(COOKIE, path="/api/auth")
+        return resp
+
+    @route("/auth/logout-all", ["POST"], allow_pending=True)
+    async def logout_all(self, request, user, body):
+        self.db.execute("UPDATE refresh_tokens SET revoked=1 WHERE user_id=?", (user["id"],))
+        return _json({"status": "ok"})
+
+    @route("/auth/me", ["GET"], allow_pending=True)
+    async def me(self, request, user, body):
+        return _json({"user": _public_user(user)})
+
+    @route("/auth/change-password", ["POST"], allow_pending=True)
+    async def change_password(self, request, user, body):
+        if not verify_password(str(body.get("current_password", "")), user["password_hash"]):
+            raise ApiError("current password is incorrect", 400)
+        new = str(body.get("new_password", ""))
+        problem = validate_password_strength(new)
+        if problem:
+            raise ApiError(problem)
+        self.db.execute(
+            "UPDATE users SET password_hash=?, must_change_password=0 WHERE id=?",
+            (hash_password(new), user["id"]),
+        )
+        self.db.execute("UPDATE refresh_tokens SET revoked=1 WHERE user_id=?", (user["id"],))
+        self.db.audit(user["username"], "change_password", ip=_ip(request))
+        fresh = self.db.one("SELECT * FROM users WHERE id=?", (user["id"],))
+        return self.d._issue(fresh, request)
+
+    @route("/auth/sessions", ["GET"])
+    async def sessions(self, request, user, body):
+        rows = self.db.query(
+            "SELECT id, ip, user_agent, created_at, expires_at FROM refresh_tokens "
+            "WHERE user_id=? AND revoked=0 AND expires_at>? ORDER BY created_at DESC",
+            (user["id"], time.time()),
+        )
+        return _json({"sessions": rows})
+
+    @route("/auth/sessions/{sid}", ["DELETE"])
+    async def revoke_session(self, request, user, body):
+        self.db.execute(
+            "UPDATE refresh_tokens SET revoked=1 WHERE id=? AND user_id=?",
+            (request.path_params["sid"], user["id"]),
+        )
+        return _json({"status": "ok"})
+
+    # ------------------------------------------------------------- profile #
+    def _validate_username(self, username: str) -> None:
+        import re
+
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", username):
+            raise ApiError("username must be 3-32 chars: letters, digits, _ . -")
+
+    def _ensure_username_free(self, username: str, own_id: str = "") -> None:
+        row = self.db.one("SELECT id FROM users WHERE username=?", (username,))
+        if row and row["id"] != own_id:
+            raise ApiError("username already taken", 409)
+
+    @route("/profile", ["PATCH"])
+    async def update_profile(self, request, user, body):
+        username = str(body.get("username", user["username"])).strip()
+        if username != user["username"]:
+            self._validate_username(username)
+            self._ensure_username_free(username, user["id"])
+        email = str(body.get("email", user["email"])).strip()
+        if email != user["email"] and user["twofa_enabled"]:
+            raise ApiError("disable 2FA before changing the email address")
+        verified = user["email_verified"] if email == user["email"] else 0
+        self.db.execute(
+            "UPDATE users SET username=?, display_name=?, email=?, email_verified=? WHERE id=?",
+            (username, str(body.get("display_name", user["display_name"])), email, verified, user["id"]),
+        )
+        self.db.audit(username, "update_profile", ip=_ip(request))
+        return _json({"user": _public_user(self.db.one("SELECT * FROM users WHERE id=?", (user["id"],)))})
+
+    @route("/2fa/enable", ["POST"])
+    async def twofa_enable(self, request, user, body):
+        if not self.db.site_bool("twofa_enabled"):
+            raise ApiError("2FA is disabled on this site", 403)
+        code = str(body.get("code", "")).strip()
+        if not code:
+            email = str(body.get("email", user["email"])).strip()
+            if "@" not in email:
+                raise ApiError("a valid email address is required")
+            self.db.execute("UPDATE users SET email=? WHERE id=?", (email, user["id"]))
+            await asyncio.to_thread(self.d._create_code, user, "enable", email)
+            return _json({"code_sent": True})
+        row = self.d._check_code(user, "enable", code)
+        backups = new_backup_codes()
+        self.db.execute(
+            "UPDATE users SET twofa_enabled=1, email_verified=1, email=?, twofa_backup_codes=? WHERE id=?",
+            (row["email"], ",".join(sha256(c) for c in backups), user["id"]),
+        )
+        self.db.audit(user["username"], "2fa_enabled", ip=_ip(request))
+        return _json({"status": "enabled", "backup_codes": backups})
+
+    @route("/2fa/disable", ["POST"])
+    async def twofa_disable(self, request, user, body):
+        if not user["twofa_enabled"]:
+            raise ApiError("2FA is not enabled")
+        if not verify_password(str(body.get("password", "")), user["password_hash"]):
+            raise ApiError("password is incorrect")
+        code = str(body.get("code", "")).strip()
+        if not code:
+            await asyncio.to_thread(self.d._create_code, user, "disable", user["email"])
+            return _json({"code_sent": True})
+        if not self.d._use_backup_code(user, code):
+            self.d._check_code(user, "disable", code)
+        self.db.execute(
+            "UPDATE users SET twofa_enabled=0, twofa_backup_codes='' WHERE id=?", (user["id"],)
+        )
+        self.db.audit(user["username"], "2fa_disabled", ip=_ip(request))
+        return _json({"status": "disabled"})
+
+    # ------------------------------------------------------------ overview #
+    @route("/overview", ["GET"])
+    async def overview(self, request, user, body):
+        spaces = self._visible_spaces(user)
+        memories = 0
+        for s in spaces:
+            memories += s["memories"]
+        tokens = self.db.one(
+            "SELECT COUNT(*) c FROM api_tokens WHERE owner_id=? AND revoked=0", (user["id"],)
+        )["c"]
+        data: dict[str, Any] = {"spaces": len(spaces), "memories": memories, "tokens": tokens}
+        if user["role"] == "superadmin":
+            data["users"] = self.db.one("SELECT COUNT(*) c FROM users")["c"]
+            data["recent_activity"] = self.db.query(
+                "SELECT at, actor, action, target FROM audit_log ORDER BY id DESC LIMIT 8"
+            )
+        return _json(data)
+
+    # -------------------------------------------------------------- spaces #
+    def _count(self, space_id: str) -> int:
+        stats = self.d.spaces.store_for(space_id).stats()
+        return int(stats.get("total_memories", stats.get("total", 0)) or 0)
+
+    def _visible_spaces(self, user: dict[str, Any]) -> list[dict[str, Any]]:
+        if user["role"] == "superadmin":
+            rows = self.db.query("SELECT * FROM spaces ORDER BY created_at")
+        else:
+            rows = self.db.query(
+                "SELECT s.* FROM spaces s JOIN space_members m ON m.space_id=s.id "
+                "WHERE m.user_id=? ORDER BY s.created_at",
+                (user["id"],),
+            )
+        out = []
+        for s in rows:
+            owner = self.db.one("SELECT username FROM users WHERE id=?", (s["owner_id"],))
+            out.append(
+                {
+                    **s,
+                    "owner": owner["username"] if owner else "",
+                    "role": self.db.space_role(s["id"], user),
+                    "members": self.db.one(
+                        "SELECT COUNT(*) c FROM space_members WHERE space_id=?", (s["id"],)
+                    )["c"],
+                    "memories": self._count(s["id"]),
+                }
+            )
+        return out
+
+    @route("/spaces", ["GET"])
+    async def list_spaces(self, request, user, body):
+        return _json({"spaces": self._visible_spaces(user)})
+
+    @route("/spaces", ["POST"])
+    async def create_space(self, request, user, body):
+        name = str(body.get("name", "")).strip()
+        if not name or len(name) > 64:
+            raise ApiError("name is required (max 64 chars)")
+        if self.db.one("SELECT id FROM spaces WHERE name=? COLLATE NOCASE", (name,)):
+            raise ApiError("a memory with that name already exists", 409)
+        sid = new_id()
+        self.db.execute(
+            "INSERT INTO spaces(id,name,description,owner_id,created_at) VALUES(?,?,?,?,?)",
+            (sid, name, str(body.get("description", "")), user["id"], utcnow()),
+        )
+        self.db.execute("INSERT INTO space_members VALUES(?,?,?)", (sid, user["id"], "owner"))
+        self.d.spaces.store_for(sid)
+        self.db.audit(user["username"], "space_create", name, _ip(request))
+        return _json({"space": self.db.one("SELECT * FROM spaces WHERE id=?", (sid,))}, 201)
+
+    @route("/spaces/{sid}", ["GET"])
+    async def get_space(self, request, user, body):
+        space = self.d._space_or_404(request.path_params["sid"])
+        role = self.d._role(space, user)
+        members = self.db.query(
+            "SELECT u.id, u.username, u.display_name, m.role FROM space_members m "
+            "JOIN users u ON u.id=m.user_id WHERE m.space_id=? ORDER BY m.role DESC, u.username",
+            (space["id"],),
+        )
+        return _json({"space": {**space, "role": role, "memories": self._count(space["id"])}, "members": members})
+
+    @route("/spaces/{sid}", ["PATCH"])
+    async def update_space(self, request, user, body):
+        space = self.d._space_or_404(request.path_params["sid"])
+        self.d._owner(space, user)
+        name = str(body.get("name", space["name"])).strip()
+        if not name:
+            raise ApiError("name is required")
+        clash = self.db.one("SELECT id FROM spaces WHERE name=? COLLATE NOCASE", (name,))
+        if clash and clash["id"] != space["id"]:
+            raise ApiError("a memory with that name already exists", 409)
+        if space["id"] == DEFAULT_SPACE_ID and name.lower() != "default":
+            raise ApiError("the default memory cannot be renamed")
+        self.db.execute(
+            "UPDATE spaces SET name=?, description=? WHERE id=?",
+            (name, str(body.get("description", space["description"])), space["id"]),
+        )
+        self.db.audit(user["username"], "space_update", name, _ip(request))
+        return _json({"status": "ok"})
+
+    @route("/spaces/{sid}", ["DELETE"])
+    async def delete_space(self, request, user, body):
+        space = self.d._space_or_404(request.path_params["sid"])
+        self.d._owner(space, user)
+        if space["id"] == DEFAULT_SPACE_ID:
+            raise ApiError("the default memory cannot be deleted")
+        self.db.execute("DELETE FROM spaces WHERE id=?", (space["id"],))
+        self.d.spaces.drop(space["id"])
+        self.db.audit(user["username"], "space_delete", space["name"], _ip(request))
+        return _json({"status": "ok"})
+
+    @route("/spaces/{sid}/members", ["POST"])
+    async def add_member(self, request, user, body):
+        space = self.d._space_or_404(request.path_params["sid"])
+        self.d._owner(space, user)
+        target = self.db.one("SELECT * FROM users WHERE username=?", (str(body.get("username", "")).strip(),))
+        if not target or not target["is_active"]:
+            raise ApiError("user not found", 404)
+        self.db.execute(
+            "INSERT OR IGNORE INTO space_members VALUES(?,?,?)", (space["id"], target["id"], "member")
+        )
+        self.db.audit(user["username"], "member_add", f"{space['name']}:{target['username']}", _ip(request))
+        return _json({"status": "ok"}, 201)
+
+    @route("/spaces/{sid}/members/{uid}", ["DELETE"])
+    async def remove_member(self, request, user, body):
+        space = self.d._space_or_404(request.path_params["sid"])
+        uid = request.path_params["uid"]
+        if uid != user["id"]:
+            self.d._owner(space, user)
+        else:
+            self.d._role(space, user)
+        member = self.db.one("SELECT role FROM space_members WHERE space_id=? AND user_id=?", (space["id"], uid))
+        if member and member["role"] == "owner":
+            raise ApiError("the owner cannot be removed")
+        self.db.execute("DELETE FROM space_members WHERE space_id=? AND user_id=?", (space["id"], uid))
+        return _json({"status": "ok"})
+
+    # ----------------------------------------------- memory content (spaces) #
+    def _store(self, request: Request, user: dict[str, Any]):
+        space = self.d._space_or_404(request.path_params["sid"])
+        self.d._role(space, user)  # any member (or superadmin) may edit content
+        return self.d.spaces.store_for(space["id"])
+
+    @route("/spaces/{sid}/memories", ["GET"])
+    async def list_memories(self, request, user, body):
+        store = self._store(request, user)
+        q = request.query_params.get("q", "").strip()
+        limit = min(int(request.query_params.get("limit", 50)), 200)
+        if q:
+            items = [m.to_dict() for m in store.search(q, limit=limit)]
+        else:
+            items = [m.to_dict() for m in store.list_all(limit=limit, offset=int(request.query_params.get("offset", 0)))]
+        return _json({"memories": items})
+
+    @route("/spaces/{sid}/memories", ["POST"])
+    async def create_memory(self, request, user, body):
+        store = self._store(request, user)
+        mem = store.store(
+            str(body.get("content", "")),
+            category=body.get("category", "general"),
+            tags=body.get("tags") or [],
+            importance=body.get("importance", 3),
+        )
+        return _json({"memory": mem.to_dict()}, 201)
+
+    @route("/spaces/{sid}/memories/{mid}", ["GET"])
+    async def get_memory(self, request, user, body):
+        store = self._store(request, user)
+        mid = request.path_params["mid"]
+        mem = store.get(mid)
+        if not mem:
+            raise ApiError("memory not found", 404)
+        links = store.links_of(mid)
+        return _json(
+            {
+                "memory": mem.to_dict(),
+                "details": [x.to_dict() for x in store.list_details(mid)],
+                "links": {
+                    "outgoing": [x.to_dict() for x in links["outgoing"]],
+                    "incoming": [x.to_dict() for x in links["incoming"]],
+                },
+                "history": store.history_of(mid, limit=10),
+            }
+        )
+
+    @route("/spaces/{sid}/memories/{mid}", ["PATCH"])
+    async def update_memory(self, request, user, body):
+        store = self._store(request, user)
+        mem = store.update(
+            request.path_params["mid"],
+            content=body.get("content"),
+            category=body.get("category"),
+            tags=body.get("tags"),
+            importance=body.get("importance"),
+        )
+        if not mem:
+            raise ApiError("memory not found", 404)
+        return _json({"memory": mem.to_dict()})
+
+    @route("/spaces/{sid}/memories/{mid}", ["DELETE"])
+    async def forget_memory(self, request, user, body):
+        if not self._store(request, user).forget(request.path_params["mid"]):
+            raise ApiError("memory not found", 404)
+        return _json({"status": "ok"})
+
+    @route("/spaces/{sid}/memories/{mid}/details", ["POST"])
+    async def add_detail(self, request, user, body):
+        det = self._store(request, user).add_detail(request.path_params["mid"], str(body.get("content", "")))
+        if not det:
+            raise ApiError("memory not found", 404)
+        return _json({"detail": det.to_dict()}, 201)
+
+    @route("/spaces/{sid}/details/{did}", ["PATCH"])
+    async def update_detail(self, request, user, body):
+        det = self._store(request, user).update_detail(request.path_params["did"], str(body.get("content", "")))
+        if not det:
+            raise ApiError("detail not found", 404)
+        return _json({"detail": det.to_dict()})
+
+    @route("/spaces/{sid}/details/{did}", ["DELETE"])
+    async def delete_detail(self, request, user, body):
+        if not self._store(request, user).delete_detail(request.path_params["did"]):
+            raise ApiError("detail not found", 404)
+        return _json({"status": "ok"})
+
+    @route("/spaces/{sid}/links", ["POST"])
+    async def add_link(self, request, user, body):
+        link = self._store(request, user).link(
+            str(body.get("source_id", "")), str(body.get("target_id", "")),
+            relation=str(body.get("relation") or "related_to"), weight=float(body.get("weight", 1.0)),
+        )
+        if not link:
+            raise ApiError("memory not found", 404)
+        return _json({"link": link.to_dict()}, 201)
+
+    @route("/spaces/{sid}/links", ["DELETE"])
+    async def remove_link(self, request, user, body):
+        n = self._store(request, user).unlink(
+            str(body.get("source_id", "")), str(body.get("target_id", "")), relation=body.get("relation")
+        )
+        return _json({"removed": n})
+
+    @route("/spaces/{sid}/trash", ["GET"])
+    async def trash(self, request, user, body):
+        return _json({"trash": self._store(request, user).list_trash(limit=100)})
+
+    @route("/spaces/{sid}/trash/{mid}/restore", ["POST"])
+    async def restore(self, request, user, body):
+        if not self._store(request, user).restore(request.path_params["mid"]):
+            raise ApiError("not in trash", 404)
+        return _json({"status": "ok"})
+
+    @route("/spaces/{sid}/graph", ["GET"])
+    async def graph(self, request, user, body):
+        return _json(self._store(request, user).export_graph())
+
+    @route("/spaces/{sid}/graph-html", ["GET"])
+    async def graph_html(self, request, user, body):
+        template = (Path(__file__).parent / "templates" / "memory_graph.html").read_text(encoding="utf-8")
+        data = json.dumps(self._store(request, user).export_graph(), ensure_ascii=False)
+        return Response(template.replace("/*__GRAPH_DATA__*/", data), media_type="text/html")
+
+    @route("/spaces/{sid}/stats", ["GET"])
+    async def stats(self, request, user, body):
+        return _json(self._store(request, user).stats())
+
+    @route("/spaces/{sid}/export", ["GET"])
+    async def export(self, request, user, body):
+        return _json(self._store(request, user).export_data())
+
+    # -------------------------------------------------------------- tokens #
+    def _token_view(self, t: dict[str, Any]) -> dict[str, Any]:
+        grants = self.db.query(
+            "SELECT s.id space_id, s.name, ts.access FROM token_spaces ts "
+            "JOIN spaces s ON s.id=ts.space_id WHERE ts.token_id=?",
+            (t["id"],),
+        )
+        return {
+            "id": t["id"], "name": t["name"], "prefix": t["prefix"], "created_at": t["created_at"],
+            "expires_at": t["expires_at"], "last_used": t["last_used"], "revoked": bool(t["revoked"]),
+            "spaces": grants,
+        }
+
+    def _grants(self, user: dict[str, Any], raw: Any) -> list[tuple[str, str]]:
+        if not isinstance(raw, list) or not raw:
+            raise ApiError("select at least one memory")
+        out = []
+        for g in raw:
+            space = self.d._space_or_404(str((g or {}).get("space_id", "")))
+            self.d._role(space, user)
+            access = (g or {}).get("access", "read")
+            if access not in {"read", "write"}:
+                raise ApiError("access must be read or write")
+            out.append((space["id"], access))
+        return out
+
+    @route("/tokens", ["GET"])
+    async def list_tokens(self, request, user, body):
+        rows = self.db.query("SELECT * FROM api_tokens WHERE owner_id=? ORDER BY created_at DESC", (user["id"],))
+        return _json({"tokens": [self._token_view(t) for t in rows]})
+
+    @route("/tokens", ["POST"])
+    async def create_token(self, request, user, body):
+        name = str(body.get("name", "")).strip()
+        if not name:
+            raise ApiError("name is required")
+        grants = self._grants(user, body.get("spaces"))
+        days = body.get("expires_days", self.db.system.get("token_default_days"))
+        days = int(days or 0)
+        plain, digest, prefix = new_api_token()
+        tid = new_id()
+        self.db.execute(
+            "INSERT INTO api_tokens(id,name,token_hash,prefix,owner_id,expires_at,created_at) VALUES(?,?,?,?,?,?,?)",
+            (tid, name, digest, prefix, user["id"], time.time() + days * 86400 if days > 0 else None, utcnow()),
+        )
+        for sid, access in grants:
+            self.db.execute("INSERT INTO token_spaces VALUES(?,?,?)", (tid, sid, access))
+        self.db.audit(user["username"], "token_create", name, _ip(request))
+        t = self.db.one("SELECT * FROM api_tokens WHERE id=?", (tid,))
+        return _json({"token": plain, "info": self._token_view(t)}, 201)
+
+    def _own_token(self, request: Request, user: dict[str, Any]) -> dict[str, Any]:
+        t = self.db.one(
+            "SELECT * FROM api_tokens WHERE id=? AND (owner_id=? OR ?)",
+            (request.path_params["tid"], user["id"], user["role"] == "superadmin"),
+        )
+        if not t:
+            raise ApiError("token not found", 404)
+        return t
+
+    @route("/tokens/{tid}", ["GET"])
+    async def get_token(self, request, user, body):
+        return _json({"token": self._token_view(self._own_token(request, user))})
+
+    @route("/tokens/{tid}", ["PATCH"])
+    async def update_token(self, request, user, body):
+        t = self._own_token(request, user)
+        if "name" in body and str(body["name"]).strip():
+            self.db.execute("UPDATE api_tokens SET name=? WHERE id=?", (str(body["name"]).strip(), t["id"]))
+        if "spaces" in body:
+            grants = self._grants(user, body["spaces"])
+            self.db.execute("DELETE FROM token_spaces WHERE token_id=?", (t["id"],))
+            for sid, access in grants:
+                self.db.execute("INSERT INTO token_spaces VALUES(?,?,?)", (t["id"], sid, access))
+        return _json({"token": self._token_view(self._own_token(request, user))})
+
+    @route("/tokens/{tid}", ["DELETE"])
+    async def revoke_token(self, request, user, body):
+        t = self._own_token(request, user)
+        self.db.execute("UPDATE api_tokens SET revoked=1 WHERE id=?", (t["id"],))
+        self.db.audit(user["username"], "token_revoke", t["name"], _ip(request))
+        return _json({"status": "ok"})
+
+    # ---------------------------------------------------------- superadmin #
+    @route("/admin/users", ["GET"], admin=True)
+    async def admin_users(self, request, user, body):
+        rows = self.db.query("SELECT * FROM users ORDER BY created_at")
+        return _json({"users": [_public_user(u) for u in rows]})
+
+    @route("/admin/users", ["POST"], admin=True)
+    async def admin_create_user(self, request, user, body):
+        username = str(body.get("username", "")).strip()
+        self._validate_username(username)
+        self._ensure_username_free(username)
+        password = str(body.get("password", ""))
+        problem = validate_password_strength(password)
+        if problem:
+            raise ApiError(problem)
+        uid = new_id()
+        self.db.execute(
+            "INSERT INTO users(id,username,password_hash,display_name,email,role,must_change_password,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (uid, username, hash_password(password), str(body.get("display_name", "")),
+             str(body.get("email", "")), "user", 1, utcnow()),
+        )
+        self.db.audit(user["username"], "user_create", username, _ip(request))
+        return _json({"user": _public_user(self.db.one("SELECT * FROM users WHERE id=?", (uid,)))}, 201)
+
+    @route("/admin/users/{uid}", ["PATCH"], admin=True)
+    async def admin_update_user(self, request, user, body):
+        target = self.db.one("SELECT * FROM users WHERE id=?", (request.path_params["uid"],))
+        if not target:
+            raise ApiError("user not found", 404)
+        if "role" in body and body["role"] != target["role"]:
+            raise ApiError("there is exactly one superadmin; roles cannot be changed")
+        username = str(body.get("username", target["username"])).strip()
+        if username != target["username"]:
+            self._validate_username(username)
+            self._ensure_username_free(username, target["id"])
+        active = int(bool(body.get("is_active", target["is_active"])))
+        if target["role"] == "superadmin" and not active:
+            raise ApiError("the superadmin cannot be deactivated")
+        self.db.execute(
+            "UPDATE users SET username=?, display_name=?, email=?, is_active=? WHERE id=?",
+            (username, str(body.get("display_name", target["display_name"])),
+             str(body.get("email", target["email"])), active, target["id"]),
+        )
+        if body.get("password"):
+            problem = validate_password_strength(str(body["password"]))
+            if problem:
+                raise ApiError(problem)
+            self.db.execute(
+                "UPDATE users SET password_hash=?, must_change_password=1 WHERE id=?",
+                (hash_password(str(body["password"])), target["id"]),
+            )
+        if body.get("reset_2fa"):
+            self.db.execute("UPDATE users SET twofa_enabled=0, twofa_backup_codes='' WHERE id=?", (target["id"],))
+        if not active or body.get("password"):
+            self.db.execute("UPDATE refresh_tokens SET revoked=1 WHERE user_id=?", (target["id"],))
+        self.db.audit(user["username"], "user_update", username, _ip(request))
+        return _json({"user": _public_user(self.db.one("SELECT * FROM users WHERE id=?", (target["id"],)))})
+
+    @route("/admin/users/{uid}", ["DELETE"], admin=True)
+    async def admin_delete_user(self, request, user, body):
+        target = self.db.one("SELECT * FROM users WHERE id=?", (request.path_params["uid"],))
+        if not target:
+            raise ApiError("user not found", 404)
+        if target["role"] == "superadmin":
+            raise ApiError("the superadmin cannot be deleted")
+        for s in self.db.query("SELECT id FROM spaces WHERE owner_id=?", (target["id"],)):
+            self.db.execute("UPDATE spaces SET owner_id=? WHERE id=?", (user["id"], s["id"]))
+            self.db.execute("INSERT OR REPLACE INTO space_members VALUES(?,?,?)", (s["id"], user["id"], "owner"))
+        self.db.execute("DELETE FROM users WHERE id=?", (target["id"],))
+        self.db.audit(user["username"], "user_delete", target["username"], _ip(request))
+        return _json({"status": "ok"})
+
+    @route("/admin/site-settings", ["GET"], admin=True)
+    async def site_get(self, request, user, body):
+        return _json({"settings": self.db.site_view()})
+
+    @route("/admin/site-settings", ["PUT"], admin=True)
+    async def site_put(self, request, user, body):
+        incoming = body.get("settings", body)
+        for key, value in incoming.items():
+            if key not in SITE_DEFAULTS or key == "smtp_tested":
+                continue
+            if key in SITE_SECRETS and not value:
+                continue  # blank = keep the stored secret
+            if isinstance(value, bool):
+                value = "true" if value else "false"
+            self.db.site_set(key, str(value))
+        if any(k.startswith("smtp_") for k in incoming):
+            self.db.site_set("smtp_tested", "false")
+        if self.db.site_bool("twofa_enabled") and not self.db.site_bool("smtp_tested"):
+            self.db.site_set("twofa_enabled", "false")
+            raise ApiError("send a successful test email before enabling 2FA")
+        self.db.audit(user["username"], "site_settings", ip=_ip(request))
+        return _json({"settings": self.db.site_view()})
+
+    @route("/admin/site-settings/test-email", ["POST"], admin=True)
+    async def site_test_email(self, request, user, body):
+        to = str(body.get("to") or user["email"]).strip()
+        if "@" not in to:
+            raise ApiError("a recipient email address is required")
+        await asyncio.to_thread(self.d._send_mail, to, "Test email", "SMTP is working.")
+        self.db.site_set("smtp_tested", "true")
+        return _json({"status": "sent"})
+
+    @route("/admin/system-settings", ["GET"], admin=True)
+    async def system_get(self, request, user, body):
+        return _json(
+            {
+                "settings": self.db.system.public_view(),
+                "supported_engines": sorted(SUPPORTED_ENGINES),
+                "migrations": migration_status(self.db.data_dir),
+                "data_dir": str(self.db.data_dir),
+            }
+        )
+
+    @route("/admin/system-settings", ["PUT"], admin=True)
+    async def system_put(self, request, user, body):
+        incoming = body.get("settings", body)
+        engine = incoming.get("db_engine")
+        if engine and engine not in SUPPORTED_ENGINES:
+            raise ApiError(f"engine {engine!r} is not available yet (supported: {', '.join(sorted(SUPPORTED_ENGINES))})")
+        for key, value in incoming.items():
+            if key not in SYSTEM_DEFAULTS or key == "jwt_secret":
+                continue
+            if key in {"db_password"} and not value:
+                continue
+            if self.db.system.is_locked(key):
+                continue
+            self.db.system.set(key, str(value), user["username"])
+        self.db.audit(user["username"], "system_settings", ip=_ip(request))
+        return _json({"settings": self.db.system.public_view()})
+
+    @route("/admin/system-settings/rotate-jwt", ["POST"], admin=True)
+    async def rotate_jwt(self, request, user, body):
+        self.db.system.set("jwt_secret", secrets.token_hex(32), user["username"])
+        self.db.execute("UPDATE refresh_tokens SET revoked=1")
+        self.db.audit(user["username"], "jwt_rotate", ip=_ip(request))
+        return _json({"status": "ok"})
+
+    @route("/admin/audit", ["GET"], admin=True)
+    async def audit(self, request, user, body):
+        limit = min(int(request.query_params.get("limit", 100)), 500)
+        offset = int(request.query_params.get("offset", 0))
+        rows = self.db.query("SELECT * FROM audit_log ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset))
+        return _json({"audit": rows})

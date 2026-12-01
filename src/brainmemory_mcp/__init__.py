@@ -26,6 +26,12 @@ Since v0.10.0 expanded to **15 tools** with 3 new capabilities:
 - ``restore_memories`` : soft delete trash, version history & rollback
 - ``transfer_memories`` : inline upload/download, file migration & database backup
 
+Since v0.14.0 web mode ships a **dashboard** (``/``, hash routes ``/#/...``),
+JWT login, two roles (superadmin/user), isolated **memory spaces**, dashboard-issued
+API tokens for ``/sse`` (``--key`` removed), optional e-mail 2FA and auto-migrating
+``app.db`` / ``system.db``. Every tool takes an optional ``space`` argument; stdio
+runs as a local superadmin.
+
 Since v0.11.7 ``transfer_memories`` supports keyset pagination (``limit`` +
 ``cursor`` + ``scope="memories"|"links"``) on ``op="export"`` so very large
 graphs can be migrated between two independent servers (e.g. local stdio and
@@ -65,7 +71,7 @@ to serve over HTTP + SSE. Memory is persisted locally under
 
 from __future__ import annotations
 
-__version__ = "0.13.1"
+__version__ = "0.14.0"
 
 from .memory import (
     Memory,

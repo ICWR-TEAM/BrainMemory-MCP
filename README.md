@@ -260,36 +260,64 @@ python3 -m brainmemory_mcp
 brainmemory-mcp --data-dir /path/to/memory
 ```
 
-### Web mode (HTTP + SSE)
+### Web mode (dashboard + HTTP/SSE)
 
-Enable with `--web` for remote / networked clients.
+Enable with `--web`. One port serves everything:
+
+| URL | What |
+|-----|------|
+| `/` | redirects to the dashboard (`/dashboard/`, hash routes such as `/#/login`) |
+| `/sse`, `/messages/` | the MCP endpoint (Bearer **API token**) |
+| `/api/*` | dashboard JSON API (JWT) |
+| `/healthz` | health check |
 
 ```bash
-# Defaults: 127.0.0.1:8765, memory in ~/.brainmemory-mcp
-brainmemory-mcp --web
-
-# Custom host/port and memory location
+brainmemory-mcp --web                      # 127.0.0.1:8765
 brainmemory-mcp --web --host 0.0.0.0 --port 9000 --data-dir /path/to/memory
-
-# Optional Bearer authorization (prefer the env var to avoid shell history)
-BRAINMEMORY_KEY='replace-with-a-strong-secret' brainmemory-mcp --web
-# Equivalent CLI form: brainmemory-mcp --web --key 'replace-with-a-strong-secret'
+brainmemory-mcp --web --no-dashboard       # MCP only
+brainmemory-mcp --reset-admin              # new superadmin password (printed once)
+brainmemory-mcp --migrate-status           # database migration status
 ```
 
-When `--key` or `BRAINMEMORY_KEY` is set, every web request must include:
+On first start a `superadmin` account (`admin`) is created. Its random password
+is printed **once** in the log (or set `BRAINMEMORY_ADMIN_PASSWORD`) and must be
+changed at first login. There is exactly one superadmin.
 
-```http
-Authorization: Bearer replace-with-a-strong-secret
+> **Breaking change (v0.14.0):** `--key` / `BRAINMEMORY_KEY` were removed. Create
+> API tokens in the dashboard (**Access**) and send `Authorization: Bearer bm_...`.
+> **stdio mode needs no setup**: it runs as a local superadmin and sees every memory space.
+
+### Dashboard
+
+Black & white UI, hash routing (`/#/memory/{id}`, `/#/access/{id}`, ...), JWT login
+(short-lived access token + rotating refresh cookie), two roles (**superadmin**, **user**).
+
+- **Memory** – create isolated *memory spaces*; share a space with other users by
+  username. Members edit the content only; the owner manages name, members and deletion.
+- **Access** – API tokens (shown once, only a hash is stored), per-space read/write.
+- **Superadmin** – User Management, Site Settings (registration on/off — default
+  **disabled**; optional e-mail 2FA over SMTP — default **disabled**), System Settings
+  (live settings in `system.db`, migrations), Audit Log.
+
+| | |
+|---|---|
+| ![Login](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/01-login.png) | ![Overview](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/02-overview.png) |
+| ![Memory list](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/03-memory-list.png) | ![Browse](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/04-memory-browse.png) |
+| ![Graph](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/05-memory-graph.png) | ![Access](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/06-access.png) |
+| ![Users](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/07-users.png) | ![Site settings](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/08-site-settings.png) |
+
+Databases are created and migrated automatically (`app.db`, `system.db`) on first
+start. Use HTTPS through a reverse proxy when exposing the server.
+
+### Docker Compose
+
+```bash
+cp .env.example .env      # optionally set BRAINMEMORY_ADMIN_PASSWORD
+docker compose up -d --build
 ```
 
-This protects both endpoints. Without a key, web mode remains unauthenticated
-for backward compatibility. Use HTTPS through a reverse proxy when exposing the
-server over a network; a Bearer key sent over plain HTTP is not encrypted.
-
-Endpoints once running in web mode:
-
-- SSE stream:      `http://<host>:<port>/sse`
-- Message POST:    `http://<host>:<port>/messages/`
+The service uses `restart: unless-stopped`, stores data in `./data`, and listens on
+port 8765 (dashboard at `http://localhost:8765/`).
 
 ### Configuration
 
@@ -298,7 +326,8 @@ Endpoints once running in web mode:
 | `--web` | `BRAINMEMORY_WEB` | `false` (stdio) |
 | `--host` | `BRAINMEMORY_HOST` | `127.0.0.1` |
 | `--port` | `BRAINMEMORY_PORT` | `8765` |
-| `--key` | `BRAINMEMORY_KEY` | unset (authorization disabled) |
+| `--no-dashboard` | `BRAINMEMORY_NO_DASHBOARD` | `false` |
+| _(removed in 0.14)_ `--key` | `BRAINMEMORY_KEY` | use dashboard API tokens |
 | `--data-dir` | `BRAINMEMORY_HOME` | `~/.brainmemory-mcp` |
 
 ## Connect a client
@@ -323,7 +352,7 @@ If installed on your `PATH`, you can use `"command": "brainmemory-mcp"` with
 
 ### Web (SSE)
 
-Start the server with `--web`, then point an SSE-capable client at the `/sse`
+Start the server with `--web`, create a token in the dashboard (**Access**), then point an SSE-capable client at the `/sse`
 endpoint:
 
 ```json
@@ -332,7 +361,7 @@ endpoint:
     "brainmemory": {
       "url": "http://127.0.0.1:8765/sse",
       "headers": {
-        "Authorization": "Bearer replace-with-a-strong-secret"
+        "Authorization": "Bearer bm_your_token_from_the_dashboard"
       }
     }
   }
@@ -365,3 +394,8 @@ tables or the FTS index), it is **backed up automatically** to
 ## License
 
 MIT
+## Memory spaces and the `space` argument
+
+Every tool accepts an optional `space` (name or id). A token that can reach a single
+space uses it automatically; with several spaces `space` is required. stdio defaults to
+the `default` space (your pre-0.14 data).

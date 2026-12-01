@@ -25,3 +25,7 @@ env/
 .DS_Store
 
 # Other
+
+# local runtime data / secrets
+data/
+.env

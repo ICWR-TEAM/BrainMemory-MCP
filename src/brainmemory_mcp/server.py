@@ -40,14 +40,28 @@ Cognitive tools (15):
 
 from __future__ import annotations
 
-import secrets
+import functools
+import inspect
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .memory import DEFAULT_RELATION, MemoryStore, default_data_dir
+from .appdb import AppDB, utcnow
+from .auth import sha256
+from .memory import DEFAULT_RELATION, default_data_dir
+from .spaces import (
+    LOCAL,
+    READ_ONLY_TOOLS,
+    Principal,
+    SpaceManager,
+    StoreProxy,
+    current_need_write,
+    current_principal,
+    current_space_ref,
+)
 
 _TEMPLATE_PATH = Path(__file__).parent / "templates" / "memory_graph.html"
 
@@ -94,8 +108,7 @@ def _apply_content_limit(
         start = int(offset) if offset is not None else 0
     except (TypeError, ValueError):
         start = 0
-    if start < 0:
-        start = 0
+    start = max(start, 0)
 
     limit: int | None = None
     if max_chars is not None:
@@ -125,12 +138,44 @@ def _apply_content_limit(
     return trimmed
 
 
-class BearerKeyMiddleware:
-    """Require a configured Bearer key for every request to an ASGI app."""
+class TokenAuthMiddleware:
+    """Authenticate MCP requests (/sse, /messages) with dashboard-issued API tokens.
 
-    def __init__(self, app: Any, key: str) -> None:
+    Sets the calling :class:`Principal` (allowed spaces + read/write) in a
+    context variable that the tool layer reads.
+    """
+
+    def __init__(self, app: Any, db: AppDB) -> None:
         self.app = app
-        self.key = key
+        self.db = db
+
+    def _principal(self, supplied: str) -> Principal | None:
+        row = self.db.one(
+            "SELECT t.*, u.is_active, u.role AS urole FROM api_tokens t "
+            "JOIN users u ON u.id=t.owner_id WHERE t.token_hash=?",
+            (sha256(supplied),),
+        )
+        if row is None or row["revoked"] or not row["is_active"]:
+            return None
+        if row["expires_at"] and row["expires_at"] < time.time():
+            return None
+        grants = {
+            r["space_id"]: r["access"]
+            for r in self.db.query(
+                "SELECT space_id, access FROM token_spaces WHERE token_id=?", (row["id"],)
+            )
+        }
+        # A token never exceeds its owner's current membership.
+        if row["urole"] != "superadmin":
+            member = {
+                r["space_id"]
+                for r in self.db.query(
+                    "SELECT space_id FROM space_members WHERE user_id=?", (row["owner_id"],)
+                )
+            }
+            grants = {k: v for k, v in grants.items() if k in member}
+        self.db.execute("UPDATE api_tokens SET last_used=? WHERE id=?", (utcnow(), row["id"]))
+        return Principal(kind="token", user_id=row["owner_id"], spaces=grants, label=row["name"])
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] not in {"http", "websocket"}:
@@ -139,14 +184,18 @@ class BearerKeyMiddleware:
 
         headers = dict(scope.get("headers", []))
         authorization = headers.get(b"authorization", b"").decode("latin-1")
-        scheme, separator, supplied_key = authorization.partition(" ")
-        authorized = (
-            separator == " "
-            and scheme.lower() == "bearer"
-            and secrets.compare_digest(supplied_key, self.key)
+        scheme, separator, supplied = authorization.partition(" ")
+        principal = (
+            self._principal(supplied.strip())
+            if separator == " " and scheme.lower() == "bearer"
+            else None
         )
-        if authorized:
-            await self.app(scope, receive, send)
+        if principal is not None:
+            reset = current_principal.set(principal)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                current_principal.reset(reset)
             return
 
         if scope["type"] == "websocket":
@@ -176,7 +225,11 @@ def create_server(
 ) -> FastMCP:
     """Create and configure the BrainMemory-MCP :class:`FastMCP` server."""
 
-    store = MemoryStore(data_dir=data_dir) if data_dir else MemoryStore()
+    from pathlib import Path as _Path
+
+    app_db = AppDB(_Path(data_dir) if data_dir else default_data_dir())
+    spaces = SpaceManager(app_db)
+    store = StoreProxy(spaces)
 
     mcp = FastMCP(
         name="BrainMemory-MCP",
@@ -199,7 +252,37 @@ def create_server(
 
     # ----------------------------------------------------------------- tools #
 
-    @mcp.tool()
+    def tool(fn: Any) -> Any:
+        """Register ``fn`` as an MCP tool with an extra optional ``space`` argument."""
+        sig = inspect.signature(fn)
+        extra = inspect.Parameter(
+            "space",
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            default=None,
+            annotation="str | None",
+        )
+        write = fn.__name__ not in READ_ONLY_TOOLS
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, space: str | None = None, **kwargs: Any) -> Any:
+            t1 = current_space_ref.set(space)
+            t2 = current_need_write.set(write)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                current_space_ref.reset(t1)
+                current_need_write.reset(t2)
+
+        wrapper.__signature__ = sig.replace(  # type: ignore[attr-defined]
+            parameters=[*sig.parameters.values(), extra]
+        )
+        wrapper.__doc__ = (fn.__doc__ or "") + (
+            "\n\n        space: Optional memory space (name or id). Required only when the"
+            " API token can access several spaces; stdio defaults to 'default'.\n"
+        )
+        return mcp.tool()(wrapper)
+
+    @tool
     def store_memories(items: list[dict[str, Any]]) -> dict[str, Any]:
         """Persist one or more new memories in the brain.
 
@@ -237,7 +320,7 @@ def create_server(
             stored += 1
         return {"status": "ok", "count": len(items), "stored": stored, "results": results}
 
-    @mcp.tool()
+    @tool
     def recall_memories(
         memory_ids: list[str],
         include_details: bool = False,
@@ -305,7 +388,7 @@ def create_server(
             "memories": results,
         }
 
-    @mcp.tool()
+    @tool
     def search_memory(
         query: str = "",
         category: str | None = None,
@@ -368,7 +451,7 @@ def create_server(
             "memories": results,
         }
 
-    @mcp.tool()
+    @tool
     def list_memories(
         limit: int = 100,
         offset: int = 0,
@@ -401,7 +484,7 @@ def create_server(
             "memories": memories,
         }
 
-    @mcp.tool()
+    @tool
     def update_memories(updates: list[dict[str, Any]]) -> dict[str, Any]:
         """Update fields of one or more existing memories.
 
@@ -447,7 +530,7 @@ def create_server(
             updated += 1
         return {"status": "ok", "count": len(updates), "updated": updated, "results": results}
 
-    @mcp.tool()
+    @tool
     def forget_memories(memory_ids: list[str]) -> dict[str, Any]:
         """Forget (soft delete) one or more memories by id.
 
@@ -476,7 +559,7 @@ def create_server(
             "results": results,
         }
 
-    @mcp.tool()
+    @tool
     def edit_details(items: list[dict[str, Any]]) -> dict[str, Any]:
         """Add, update, or delete extra facts (details) attached to memories.
 
@@ -603,7 +686,7 @@ def create_server(
                 )
         return {"status": "ok", "count": len(items), "applied": applied, "results": results}
 
-    @mcp.tool()
+    @tool
     def edit_links(items: list[dict[str, Any]]) -> dict[str, Any]:
         """Create or remove directed connections (links) between memories.
 
@@ -722,7 +805,7 @@ def create_server(
                 )
         return {"status": "ok", "count": len(items), "applied": applied, "results": results}
 
-    @mcp.tool()
+    @tool
     def recall_related(
         memory_id: str,
         depth: int = 1,
@@ -763,7 +846,7 @@ def create_server(
             ]
         return {"status": "ok", **result}
 
-    @mcp.tool()
+    @tool
     def connect_memories(
         from_id: str,
         to_id: str,
@@ -800,7 +883,7 @@ def create_server(
             ]
         return {"status": "ok", **result}
 
-    @mcp.tool()
+    @tool
     def memory_map(
         memory_id: str | None = None,
         depth: int = 2,
@@ -833,14 +916,14 @@ def create_server(
             ]
         return {"status": "ok", **result}
 
-    @mcp.tool()
+    @tool
     def summarize_memories() -> dict[str, Any]:
         """Summarize the brain memory: totals, categories, top tags, connections."""
         return {"status": "ok", "summary": store.stats()}
 
     # -- new tools (v0.10.0) ------------------------------------------------ #
 
-    @mcp.tool()
+    @tool
     def export_graph_html(
         output_path: str,
         category: str | None = None,
@@ -880,7 +963,7 @@ def create_server(
             "bytes": len(rendered.encode("utf-8")),
         }
 
-    @mcp.tool()
+    @tool
     def restore_memories(items: list[dict[str, Any]]) -> dict[str, Any]:
         """Soft delete safety net: manage trashed memories, history & rollback.
 
@@ -1047,7 +1130,7 @@ def create_server(
                 )
         return {"status": "ok", "count": len(items), "applied": applied, "results": results}
 
-    @mcp.tool()
+    @tool
     def transfer_memories(
         op: str,
         data: dict[str, Any] | None = None,
@@ -1177,7 +1260,30 @@ def create_server(
 
         return json.dumps(store.memory_map(), indent=2)
 
+    mcp.app_db = app_db  # type: ignore[attr-defined]
+    mcp.spaces = spaces  # type: ignore[attr-defined]
     return mcp
+
+
+def build_web_app(server: FastMCP) -> Any:
+    """One ASGI app: dashboard + API at ``/``, MCP (token-protected) at /sse."""
+    from .dashboard import build_app
+
+    db: AppDB = server.app_db  # type: ignore[attr-defined]
+    dashboard = build_app(db, server.spaces)  # type: ignore[attr-defined]
+    mcp_app = TokenAuthMiddleware(server.sse_app(), db)
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            await mcp_app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path == "/sse" or path.startswith(("/sse/", "/messages")):
+            await mcp_app(scope, receive, send)
+        else:
+            await dashboard(scope, receive, send)
+
+    return app
 
 
 def run(
@@ -1186,43 +1292,51 @@ def run(
     host: str = "127.0.0.1",
     port: int = 8765,
     data_dir: str | None = None,
-    key: str | None = None,
+    dashboard: bool = True,
 ) -> None:
     """Create the server and run it.
 
     Args:
-        web: When ``True``, serve over HTTP + SSE. Otherwise use stdio
-            (the default), suitable for ``uvx brainmemory-mcp`` and clients
-            that launch the server as a subprocess.
+        web: When ``True``, serve over HTTP + SSE (+ the dashboard). Otherwise
+            use stdio, which runs as a local superadmin (no auth, all spaces).
         host: Interface to bind in web mode.
         port: TCP port to listen on in web mode.
         data_dir: Directory to persist memories in.
-        key: Optional Bearer key required by every request in web mode.
+        dashboard: Serve the dashboard/API in web mode (``--no-dashboard`` off).
     """
     server = create_server(host=host, port=port, data_dir=data_dir)
     resolved_dir = data_dir or str(default_data_dir())
+    db: AppDB = server.app_db  # type: ignore[attr-defined]
 
     if web:
-        # Web (SSE) mode: it is safe to log to stdout.
-        auth_status = "Bearer key required" if key else "disabled"
+        import uvicorn
+
+        generated = db.ensure_admin_password()
         print(
-            f"BrainMemory-MCP (SSE) listening on http://{host}:{port}/sse\n"
-            f"  message endpoint : http://{host}:{port}/messages/\n"
-            f"  authorization    : {auth_status}\n"
-            f"  memory directory : {resolved_dir}",
+            f"BrainMemory-MCP (web) on http://{host}:{port}\n"
+            f"  dashboard        : http://{host}:{port}/  (hash routes, e.g. /#/login)\n"
+            f"  MCP (SSE)        : http://{host}:{port}/sse  (Bearer API token from the dashboard)\n"
+            f"  data directory   : {resolved_dir}",
             flush=True,
         )
-        if key:
-            import uvicorn
-
-            app = BearerKeyMiddleware(server.sse_app(), key)
-            uvicorn.run(app, host=host, port=port, log_level="info")
+        if generated:
+            print(
+                "  FIRST RUN - superadmin account created:\n"
+                f"    username: admin\n    password: {generated}\n"
+                "    (shown once; you must change it at first login)",
+                flush=True,
+            )
+        if dashboard:
+            app = build_web_app(server)
         else:
-            server.run(transport="sse")
+            app = TokenAuthMiddleware(server.sse_app(), db)
+        uvicorn.run(app, host=host, port=port, log_level="info")
     else:
         # stdio mode: stdout is reserved for the MCP protocol, so log to stderr.
+        current_principal.set(LOCAL)
         print(
-            f"BrainMemory-MCP (stdio) ready.\n" f"  memory directory : {resolved_dir}",
+            f"BrainMemory-MCP (stdio, local superadmin) ready.\n"
+            f"  memory directory : {resolved_dir}",
             file=sys.stderr,
             flush=True,
         )
