@@ -203,3 +203,49 @@ def test_key_option_removed():
     from brainmemory_mcp.__main__ import main
 
     assert main(["--web", "--key", "x"]) == 2
+
+
+def test_graph_filters_are_applied_by_the_backend(env):
+    _, client, pw = env
+    h = auth(admin_session(client, pw))
+    sid = client.post("/api/spaces", json={"name": "G"}, headers=h).json()["space"]["id"]
+
+    def mem(text, cat, tags, imp):
+        r = client.post(f"/api/spaces/{sid}/memories",
+                        json={"content": text, "category": cat, "tags": tags, "importance": imp}, headers=h)
+        return r.json()["memory"]["id"]
+
+    a = mem("alpha jwt auth token", "arch", ["auth", "jwt"], 5)
+    b = mem("beta docker compose deploy", "ops", ["docker"], 2)
+    c = mem("gamma dashboard routes", "arch", ["ui"], 4)
+    d = mem("delta lonely note", "misc", [], 1)
+    for s, t, rel in [(a, c, "relates_to"), (c, b, "depends_on")]:
+        client.post(f"/api/spaces/{sid}/links", json={"source_id": s, "target_id": t, "relation": rel}, headers=h)
+
+    def g(**q):
+        r = client.get(f"/api/spaces/{sid}/graph", params=q, headers=h)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    full = g()
+    assert full["stats"]["total_nodes"] == 4 and len(full["links"]) == 2
+    assert full["facets"]["categories"] == {"arch": 2, "ops": 1, "misc": 1}
+    assert {n["id"] for n in g(category="arch")["nodes"]} == {a, c}
+    assert {n["id"] for n in g(tags="auth,jwt")["nodes"]} == {a}
+    assert {n["id"] for n in g(min_importance=4)["nodes"]} == {a, c}
+    assert {n["id"] for n in g(q="docker")["nodes"]} == {b}
+    assert {n["id"] for n in g(q="docker", expand=1)["nodes"]} >= {b}
+    only_dep = g(relation="depends_on")
+    assert len(only_dep["links"]) == 1 and only_dep["links"][0]["relation"] == "depends_on"
+    assert {n["id"] for n in g(hide_isolated=1)["nodes"]} == {a, b, c}
+    foc = g(focus=a, depth=1)
+    assert {n["id"] for n in foc["nodes"]} == {a, c}
+    assert {n["id"] for n in g(focus=a, depth=2)["nodes"]} == {a, b, c}
+    lim = g(limit=2)
+    assert lim["stats"]["truncated"] is True and lim["stats"]["matched_nodes"] == 4
+    assert {n["id"] for n in lim["nodes"]} == {a, c}  # top by importance
+    assert all(l["source"] in {a, c} and l["target"] in {a, c} for l in lim["links"])
+    assert client.get(f"/api/spaces/{sid}/graph", params={"focus": "nope"}, headers=h).status_code == 404
+    assert client.get(f"/api/spaces/{sid}/graph", params={"limit": "x"}, headers=h).status_code == 400
+    assert "graph3d.js" in client.get("/dashboard/").text
+    assert client.get("/dashboard/graph3d.js").status_code == 200

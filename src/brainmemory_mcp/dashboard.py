@@ -811,7 +811,103 @@ class ApiRoutes:
 
     @route("/spaces/{sid}/graph", ["GET"])
     async def graph(self, request, user, body):
-        return _json(self._store(request, user).export_graph())
+        """Graph for the 3D viewer. All filtering happens here, server-side.
+
+        Query: ``q`` (full-text; ``expand=1`` adds graph neighbours of hits),
+        ``category`` (comma list, any), ``tags`` (comma list, all), ``min_importance``,
+        ``relation`` (comma list), ``focus`` (memory id) + ``depth`` (1-4 hops),
+        ``hide_isolated``, ``limit`` (top nodes by importance/degree, max 2000),
+        ``label_length``. The response also carries unfiltered ``facets`` for building the UI.
+        """
+        store = self._store(request, user)
+        qp = request.query_params
+
+        def num(name: str, default: int, lo: int, hi: int) -> int:
+            try:
+                return max(lo, min(hi, int(qp.get(name, default))))
+            except ValueError as exc:
+                raise ApiError(f"{name} must be an integer") from exc
+
+        def csv(name: str) -> list[str]:
+            return [x.strip() for x in qp.get(name, "").split(",") if x.strip()]
+
+        def flag(name: str) -> bool:
+            return qp.get(name, "").lower() in {"1", "true", "yes", "on"}
+
+        cats, tags, rels = csv("category"), csv("tags"), set(csv("relation"))
+        min_imp = num("min_importance", 1, 1, 5)
+        limit = num("limit", 500, 1, 2000)
+        depth = num("depth", 1, 1, 4)
+        full = store.export_graph(label_length=num("label_length", 60, 10, 400))
+        all_nodes, all_links = full["nodes"], full["links"]
+
+        facets: dict[str, Any] = {"categories": {}, "tags": {}, "relations": {}}
+        for n in all_nodes:
+            facets["categories"][n["category"]] = facets["categories"].get(n["category"], 0) + 1
+            for t in n["tags"]:
+                facets["tags"][t] = facets["tags"].get(t, 0) + 1
+        for l in all_links:
+            facets["relations"][l["relation"]] = facets["relations"].get(l["relation"], 0) + 1
+        facets["tags"] = dict(sorted(facets["tags"].items(), key=lambda kv: -kv[1])[:60])
+
+        keep = {
+            n["id"]
+            for n in all_nodes
+            if (not cats or n["category"] in cats)
+            and all(t in n["tags"] for t in tags)
+            and n["importance"] >= min_imp
+        }
+        q = qp.get("q", "").strip()
+        if q:
+            hits = store.search(q, limit=300, expand=flag("expand"))
+            keep &= {m.id for m in hits}
+        links = [
+            l for l in all_links if (not rels or l["relation"] in rels)
+        ]
+        focus = qp.get("focus", "").strip()
+        if focus:
+            known = {n["id"] for n in all_nodes}
+            if focus not in known:
+                raise ApiError("focus memory not found", 404)
+            adj: dict[str, set[str]] = {}
+            for l in links:
+                adj.setdefault(l["source"], set()).add(l["target"])
+                adj.setdefault(l["target"], set()).add(l["source"])
+            region, frontier = {focus}, {focus}
+            for _ in range(depth):
+                frontier = {m for f in frontier for m in adj.get(f, ())} - region
+                region |= frontier
+            keep &= region
+            keep.add(focus)
+        links = [l for l in links if l["source"] in keep and l["target"] in keep]
+        degree: dict[str, int] = {}
+        for l in links:
+            degree[l["source"]] = degree.get(l["source"], 0) + 1
+            degree[l["target"]] = degree.get(l["target"], 0) + 1
+        nodes = [dict(n, degree=degree.get(n["id"], 0)) for n in all_nodes if n["id"] in keep]
+        if flag("hide_isolated"):
+            nodes = [n for n in nodes if n["degree"] > 0 or n["id"] == focus]
+        matched = len(nodes)
+        if len(nodes) > limit:
+            nodes.sort(key=lambda n: (n["id"] != focus, -n["importance"], -n["degree"]))
+            nodes = nodes[:limit]
+        shown = {n["id"] for n in nodes}
+        links = [l for l in links if l["source"] in shown and l["target"] in shown]
+        return _json(
+            {
+                "nodes": nodes,
+                "links": links,
+                "facets": facets,
+                "stats": {
+                    "total_nodes": len(all_nodes),
+                    "total_links": len(all_links),
+                    "matched_nodes": matched,
+                    "shown_nodes": len(nodes),
+                    "shown_links": len(links),
+                    "truncated": matched > len(nodes),
+                },
+            }
+        )
 
     @route("/spaces/{sid}/graph-html", ["GET"])
     async def graph_html(self, request, user, body):

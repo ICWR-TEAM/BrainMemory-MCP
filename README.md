@@ -294,6 +294,12 @@ Polished black (`#000`) & white UI that is fully responsive, with a show/hide si
 
 - **Memory** – create isolated *memory spaces*; share a space with other users by
   username. Members edit the content only; the owner manages name, members and deletion.
+- **3D graph** – each memory space has an interactive 3D graph right in the dashboard (no CDN, no extra
+  dependency): drag to rotate, scroll/pinch to zoom, right-drag to pan, click a node for details and its
+  connections, double-click to focus. Shapes show the category, size shows importance. Filters run on the
+  **server** (`GET /api/spaces/{id}/graph`): full-text search (optionally with related memories), categories,
+  tags, minimum importance, relation, *focus on a memory + N hops*, hide unconnected, and a node limit.
+  Export as PNG or standalone 3D HTML.
 - **Access** – API tokens (shown once, only a hash is stored), per-space read/write.
 - **Superadmin** – User Management, Site Settings (registration on/off — default
   **disabled**; optional e-mail 2FA over SMTP — default **disabled**), System Settings
@@ -307,6 +313,8 @@ Polished black (`#000`) & white UI that is fully responsive, with a show/hide si
 | ![Users](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/07-users.png) | ![Site settings](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/08-site-settings.png) |
 | ![System settings](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/09-system-settings.png) | ![Sidebar hidden](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/10-sidebar-hidden.png) |
 | ![Mobile](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/11-mobile.png) | ![Mobile menu](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/12-mobile-menu.png) |
+| ![3D graph](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/13-graph-3d.png) | ![3D graph selected](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/14-graph-3d-selected.png) |
+| ![3D graph focus](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/15-graph-3d-focus.png) | ![3D graph mobile](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/16-graph-3d-mobile.png) |
 
 Databases are created and migrated automatically on first start. Use HTTPS through a
 reverse proxy when exposing the server.

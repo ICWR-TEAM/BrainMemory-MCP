@@ -128,6 +128,30 @@ pre{padding:12px 14px;overflow:auto;white-space:pre-wrap;border-radius:var(--r-s
 iframe{width:100%;height:70vh;border:1px solid var(--bd);border-radius:var(--r-sm)}
 canvas{border-radius:var(--r-sm)}
 
+/* ---------- 3D graph ---------- */
+button.chip{padding:4px 12px;border:1px solid var(--bd2);border-radius:999px;background:transparent;color:var(--fg);font-size:12.5px;font-weight:500}
+button.chip:hover{background:var(--hover);opacity:1}
+button.chip.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 2px}
+.g3d-layout{display:grid;grid-template-columns:300px minmax(0,1fr);gap:16px;align-items:start}
+.g3d-filters{position:sticky;top:76px;max-height:calc(100vh - 96px);overflow-y:auto;margin:0}
+.g3d-main{min-width:0}
+.g3d-stage{position:relative;height:calc(100vh - 200px);min-height:440px;border:1px solid var(--bd);border-radius:var(--r);overflow:hidden;background:var(--bg);margin-bottom:16px}
+.g3d-stage:fullscreen{height:100vh;border-radius:0;border:0}
+.g3d-canvas{width:100%;height:100%;display:block}
+.g3d-tools{position:absolute;top:10px;right:10px;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:calc(100% - 20px)}
+.g3d-tools button.on{background:var(--fg);color:var(--bg)}
+.g3d-legend{position:absolute;left:12px;bottom:10px;display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--mut);max-width:70%;pointer-events:none}
+.g3d-legend b{color:var(--fg);font-weight:500;margin-right:4px}
+.g3d-hint{position:absolute;left:12px;top:10px;font-size:12px;color:var(--mut);pointer-events:none}
+[hidden]{display:none !important}
+.g3d-empty{position:absolute;inset:0;display:grid;place-items:center;color:var(--mut);pointer-events:none}
+.nb{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--bd);cursor:pointer}
+.nb:hover{background:var(--soft)}
+.nb:last-child{border-bottom:0}
+@media (max-width:1100px){.g3d-layout{grid-template-columns:1fr}.g3d-main{order:-1}.g3d-filters{position:static;max-height:none}}
+@media (max-width:900px){.g3d-stage{height:62vh;min-height:380px}.g3d-hint{display:none}.g3d-legend{max-width:96%}}
+
 /* ---------- auth pages ---------- */
 .login{width:min(400px,100% - 32px);margin:10vh auto;padding:30px;border:1px solid var(--bd);border-radius:18px;animation:rise .35s var(--ease)}
 .login .logo{margin:0 auto 14px;width:44px;height:44px;border-radius:14px;font-size:20px}

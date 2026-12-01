@@ -130,6 +130,7 @@
   }
 
   async function memoryPage(sid, tab) {
+    killGraph();
     tab = tab || "browse";
     const info = await api("/spaces/" + sid); const sp = info.space; const owner = sp.role === "owner";
     const tabs = [["browse", "Browse"], ["graph", "Graph"], ["trash", "Trash"], ["members", "Members"]]; if (owner) tabs.push(["settings", "Settings"]);
@@ -160,15 +161,89 @@
         $("div", { class: "row" }, target, rel, $("button", { onclick: () => guard(out, async () => { await api("/spaces/" + sid + "/links", { method: "POST", body: { source_id: mid, target_id: target.value.trim(), relation: rel.value.trim() || "related_to" } }); reload(); }) }, "Link"))),
       $("div", { class: "card" }, $("h3", {}, "History"), table(["When", "Change"], (d.history || []).map((x) => [fmt(x.changed_at || x.created_at), x.change || ""]))));
   }
+  function killGraph() { if (S.g3d) { S.g3d.destroy(); S.g3d = null; } }
   async function graph(sid, body) {
-    const g = await api("/spaces/" + sid + "/graph"); const cv = $("canvas", { width: 900, height: 520, style: "width:100%;border:1px solid var(--bd)" });
-    body.replaceChildren($("div", { class: "card" }, $("div", { class: "row" }, $("span", { class: "mut" }, g.nodes.length + " nodes · " + g.links.length + " links"), $("button", { class: "ghost sm", onclick: async () => {
-      const r = await raw("/spaces/" + sid + "/graph-html"); const b = await r.blob(); const a = $("a", { href: URL.createObjectURL(b), download: "memory-graph.html" }); a.click();
-    } }, "Download 3D HTML")), cv));
-    const ctx = cv.getContext("2d"); const cs = getComputedStyle(document.body); const fg = cs.getPropertyValue("--fg"); const bd = cs.getPropertyValue("--mut");
-    const pos = {}; const N = g.nodes.length; g.nodes.forEach((n, i) => { const a = (2 * Math.PI * i) / Math.max(N, 1); pos[n.id] = [450 + 380 * Math.cos(a), 260 + 220 * Math.sin(a)]; });
-    ctx.strokeStyle = bd; ctx.globalAlpha = 0.5; g.links.forEach((l) => { const a = pos[l.source], b = pos[l.target]; if (a && b) { ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...b); ctx.stroke(); } });
-    ctx.globalAlpha = 1; ctx.fillStyle = fg; ctx.font = "10px sans-serif"; g.nodes.forEach((n) => { const [x, y] = pos[n.id]; ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fill(); ctx.fillText((n.label || "").slice(0, 22), x + 6, y + 3); });
+    killGraph();
+    const st = { q: "", expand: false, cats: new Set(), tags: new Set(), min: 1, rel: "", limit: 500, hide: false, focus: "", depth: 2 };
+    const out = $("div"), info = $("div"), stat = $("span", { class: "mut" }, "Loading..."), legend = $("div", { class: "g3d-legend" });
+    const cv = $("canvas", { class: "g3d-canvas" }), empty = $("div", { class: "g3d-empty", hidden: true }, "No memories match these filters");
+    const focusBar = $("div", { class: "row", style: "margin-top:12px" });
+    const catBox = $("div", { class: "chips" }), tagBox = $("div", { class: "chips" });
+    const q = $("input", { placeholder: "Search (full-text)..." }), exp = $("input", { type: "checkbox" });
+    const min = $("select", {}, [1, 2, 3, 4, 5].map((i) => $("option", { value: i }, i === 1 ? "Any importance" : "Importance >= " + i)));
+    const rel = $("select", {}, $("option", { value: "" }, "All relations"));
+    const lim = $("select", {}, [100, 250, 500, 1000, 2000].map((i) => $("option", { value: i, selected: i === 500 }, "Up to " + i + " nodes")));
+    const hide = $("input", { type: "checkbox" });
+    let facetsBuilt = false, timer = 0, seq = 0, g3;
+
+    const qs = () => { const p = new URLSearchParams(); if (st.q) { p.set("q", st.q); if (st.expand) p.set("expand", "1"); } if (st.cats.size) p.set("category", [...st.cats].join(",")); if (st.tags.size) p.set("tags", [...st.tags].join(",")); if (st.min > 1) p.set("min_importance", st.min); if (st.rel) p.set("relation", st.rel); if (st.hide) p.set("hide_isolated", "1"); if (st.focus) { p.set("focus", st.focus); p.set("depth", st.depth); } p.set("limit", st.limit); return p.toString(); };
+    function chip(box, set, name, count) { const b = $("button", { class: "chip", onclick: () => { set.has(name) ? set.delete(name) : set.add(name); b.classList.toggle("on", set.has(name)); schedule(); } }, name + " " + count); box.append(b); }
+    function renderFocus(label) {
+      focusBar.replaceChildren();
+      if (!st.focus) return;
+      const dsel = $("select", { style: "width:auto", onchange: () => { st.depth = +dsel.value; schedule(); } }, [1, 2, 3, 4].map((i) => $("option", { value: i, selected: i === st.depth }, i + (i === 1 ? " hop" : " hops"))));
+      focusBar.append($("span", {}, "Focused on: ", $("b", {}, (label || st.focus).slice(0, 60))), dsel, $("button", { class: "ghost sm", onclick: () => { st.focus = ""; renderFocus(); schedule(); } }, "Clear focus"));
+    }
+    function renderLegend() { legend.replaceChildren(); const G = { circle: "\u25CF", square: "\u25A0", diamond: "\u25C6", triangle: "\u25B2", ring: "\u25CB", cross: "\u271A" }; if (g3) for (const [c, sh] of g3.categories()) legend.append($("span", {}, $("b", {}, G[sh] || "\u25CF"), c)); }
+    async function load() {
+      const my = ++seq;
+      try {
+        const d = await api("/spaces/" + sid + "/graph?" + qs());
+        if (my !== seq || !g3) return;
+        if (!facetsBuilt) {
+          facetsBuilt = true;
+          Object.entries(d.facets.categories).sort((a, b) => b[1] - a[1]).forEach(([k, v]) => chip(catBox, st.cats, k, v));
+          Object.entries(d.facets.tags).slice(0, 18).forEach(([k, v]) => chip(tagBox, st.tags, k, v));
+          Object.entries(d.facets.relations).forEach(([k, v]) => rel.append($("option", { value: k }, k + " (" + v + ")")));
+        }
+        g3.setData(d.nodes, d.links); renderLegend(); empty.hidden = d.nodes.length > 0;
+        const s = d.stats; stat.textContent = s.shown_nodes + " of " + s.total_nodes + " memories · " + s.shown_links + " links" + (s.truncated ? " · showing top " + s.shown_nodes + " of " + s.matched_nodes + " matches (raise the limit or add filters)" : "");
+        if (st.focus && !st.focusLabel) { const f = d.nodes.find((n) => n.id === st.focus); if (f) { st.focusLabel = f.label; renderFocus(f.label); } }
+        msg(out, "", false); out.replaceChildren();
+      } catch (e) { msg(out, e.message, true); }
+    }
+    function schedule() { clearTimeout(timer); timer = setTimeout(load, 220); }
+    q.addEventListener("keydown", (e) => { if (e.key === "Enter") { st.q = q.value.trim(); load(); } });
+    q.addEventListener("input", () => { st.q = q.value.trim(); schedule(); });
+    exp.addEventListener("change", () => { st.expand = exp.checked; if (st.q) schedule(); });
+    min.addEventListener("change", () => { st.min = +min.value; schedule(); });
+    rel.addEventListener("change", () => { st.rel = rel.value; schedule(); });
+    lim.addEventListener("change", () => { st.limit = +lim.value; schedule(); });
+    hide.addEventListener("change", () => { st.hide = hide.checked; schedule(); });
+
+    async function showInfo(n) {
+      info.replaceChildren();
+      if (!n) return;
+      const box = $("div", { class: "card" }, $("h3", {}, n.label), $("div", { class: "row mut" }, $("span", {}, "category: " + n.category), $("span", {}, "importance: " + n.importance), $("span", {}, "links: " + n.neighbors.length)), $("div", {}, n.tags.map((t) => $("span", { class: "tag" }, t))));
+      const full = $("p", {}, ""); box.append(full);
+      box.append($("div", { class: "row", style: "margin:10px 0" },
+        $("button", { onclick: () => { killGraph(); detail(sid, n.id, body); } }, "Open memory"),
+        $("button", { class: "ghost", onclick: () => { st.focus = n.id; st.focusLabel = n.label; renderFocus(n.label); load(); } }, "Focus on this memory")));
+      if (n.neighbors.length) box.append($("h3", { style: "margin-top:14px" }, "Connected memories"), n.neighbors.map((x) => $("div", { class: "nb", onclick: () => g3.select(x.id) }, $("code", {}, x.dir === "out" ? "\u2192 " + x.rel : "\u2190 " + x.rel), x.label)));
+      info.append(box);
+      try { const m = await api("/spaces/" + sid + "/memories/" + n.id); full.textContent = m.memory.content; } catch (_) { /* label is enough */ }
+    }
+    const tool = (label, fn, on) => { const b = $("button", { class: "ghost sm" + (on ? " on" : ""), onclick: () => fn(b) }, label); return b; };
+    const stage = $("div", { class: "g3d-stage" }, cv, empty,
+      $("div", { class: "g3d-tools" },
+        tool("Auto-rotate", (b) => { g3.setAutoRotate(!g3.isAutoRotate()); b.classList.toggle("on", g3.isAutoRotate()); }, true),
+        tool("Labels", (b) => { g3.setLabels(!g3.isLabels()); b.classList.toggle("on", g3.isLabels()); }, true),
+        tool("Reset view", () => g3.resetView()), tool("Re-layout", () => g3.relayout()),
+        tool("Fullscreen", () => { document.fullscreenElement ? document.exitFullscreen() : stage.requestFullscreen && stage.requestFullscreen(); }),
+        tool("PNG", () => { const a = $("a", { href: g3.png(), download: "memory-graph.png" }); a.click(); }),
+        tool("3D HTML", async () => { const r = await raw("/spaces/" + sid + "/graph-html"); const b = await r.blob(); $("a", { href: URL.createObjectURL(b), download: "memory-graph.html" }).click(); })),
+      legend);
+    const reset = () => { st.q = ""; st.expand = false; st.cats.clear(); st.tags.clear(); st.min = 1; st.rel = ""; st.hide = false; st.focus = ""; st.focusLabel = ""; q.value = ""; exp.checked = false; min.value = 1; rel.value = ""; hide.checked = false; catBox.querySelectorAll(".on").forEach((b) => b.classList.remove("on")); tagBox.querySelectorAll(".on").forEach((b) => b.classList.remove("on")); renderFocus(); load(); };
+    const filters = $("div", { class: "card g3d-filters" }, $("div", { class: "row", style: "justify-content:space-between" }, $("h3", { style: "margin:0" }, "Filters"), $("button", { class: "ghost sm", onclick: reset }, "Reset")),
+      $("p", { class: "mut", style: "margin:4px 0 0;font-size:12px" }, "Applied by the server on every change."),
+      $("label", {}, "Search"), q, $("label", { style: "display:flex;gap:6px;align-items:center;margin:8px 0 0" }, exp, "include related memories"),
+      $("label", {}, "Importance"), min, $("label", {}, "Relation"), rel, $("label", {}, "Limit"), lim,
+      $("label", { style: "display:flex;gap:6px;align-items:center;margin:12px 0 0" }, hide, "hide unconnected memories"),
+      $("label", {}, "Categories (any)"), catBox, $("label", {}, "Tags (all selected)"), tagBox, focusBar, $("div", { style: "margin-top:14px" }, stat), out);
+    body.replaceChildren($("div", { class: "g3d-layout" }, filters, $("div", { class: "g3d-main" }, stage, $("p", { class: "mut", style: "margin:-6px 0 16px;font-size:12px" }, "Drag to rotate · scroll or pinch to zoom · right-drag (or shift-drag) to pan · click a node for details · double-click to focus on it. Shapes show the category, size shows importance."), info)));
+    g3 = BMGraph3D.create(cv, { onSelect: showInfo, onFocus: (d) => { st.focus = d.id; st.focusLabel = d.label; renderFocus(d.label); load(); } });
+    S.g3d = g3;
+    await load();
   }
   async function trash(sid, body) {
     const d = await api("/spaces/" + sid + "/trash"); const out = $("div");
@@ -279,6 +354,7 @@
 
   // ---- router ----
   async function router() {
+    killGraph();
     const path = (location.hash.slice(1) || "/").split("?")[0]; const seg = path.split("/").filter(Boolean);
     if (path === "/login") return login();
     if (path === "/register") return register();
