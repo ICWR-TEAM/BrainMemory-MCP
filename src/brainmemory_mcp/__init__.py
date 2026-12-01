@@ -75,7 +75,7 @@ to serve over HTTP + SSE. Memory is persisted locally under
 
 from __future__ import annotations
 
-__version__ = "0.15.2"
+__version__ = "0.15.3"
 
 from .memory import (
     Memory,
