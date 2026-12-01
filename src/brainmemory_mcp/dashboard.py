@@ -42,6 +42,7 @@ from .auth import (
     validate_password_strength,
     verify_password,
 )
+from . import portability
 from .spaces import SpaceManager
 
 STATIC_DIR = Path(__file__).parent / "dashboard_static"
@@ -338,6 +339,41 @@ class ApiRoutes:
         self.d = d
         self.db = d.db
 
+    # ------------------------------------------------------------- helpers #
+    @staticmethod
+    def _paging(request: Request, default: int = 25, maximum: int = 200) -> tuple[int, int]:
+        qp = request.query_params
+        try:
+            return (
+                max(1, min(maximum, int(qp.get("limit", default)))),
+                max(0, int(qp.get("offset", 0))),
+            )
+        except ValueError as exc:
+            raise ApiError("limit and offset must be integers") from exc
+
+    @staticmethod
+    def _like(text: str) -> str:
+        return "%" + text.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+
+    @staticmethod
+    def _csv(request: Request, name: str) -> list[str]:
+        return [x.strip() for x in request.query_params.get(name, "").split(",") if x.strip()]
+
+    @staticmethod
+    def _flag(request: Request, name: str) -> bool:
+        return request.query_params.get(name, "").lower() in {"1", "true", "yes", "on"}
+
+    @staticmethod
+    def _int(request: Request, name: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(request.query_params.get(name, default))))
+        except ValueError as exc:
+            raise ApiError(f"{name} must be an integer") from exc
+
+    def _confirm(self, user: dict[str, Any], body: dict[str, Any]) -> None:
+        if not verify_password(str(body.get("password", "")), user["password_hash"]):
+            raise ApiError("your password is incorrect", 403)
+
     # -------------------------------------------------------------- public #
     @route("/public/config", ["GET"], auth=False)
     async def public_config(self, request, user, body):
@@ -474,12 +510,15 @@ class ApiRoutes:
 
     @route("/auth/sessions", ["GET"])
     async def sessions(self, request, user, body):
+        limit, offset = self._paging(request, 10, 100)
+        base = "FROM refresh_tokens WHERE user_id=? AND revoked=0 AND expires_at>?"
+        args = [user["id"], time.time()]
+        total = self.db.one(f"SELECT COUNT(*) AS c {base}", args)["c"]
         rows = self.db.query(
-            "SELECT id, ip, user_agent, created_at, expires_at FROM refresh_tokens "
-            "WHERE user_id=? AND revoked=0 AND expires_at>? ORDER BY created_at DESC",
-            (user["id"], time.time()),
+            f"SELECT id, ip, user_agent, created_at, expires_at {base} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            [*args, limit, offset],
         )
-        return _json({"sessions": rows})
+        return _json({"sessions": rows, "total": total, "limit": limit, "offset": offset})
 
     @route("/auth/sessions/{sid}", ["DELETE"])
     async def revoke_session(self, request, user, body):
@@ -607,7 +646,47 @@ class ApiRoutes:
 
     @route("/spaces", ["GET"])
     async def list_spaces(self, request, user, body):
-        return _json({"spaces": self._visible_spaces(user)})
+        """Paginated + filtered list. ``q``, ``scope`` (all|owned|shared), ``sort`` (name|created), ``order``."""
+        qp = request.query_params
+        limit, offset = self._paging(request, 25)
+        params: list[Any] = []
+        if user["role"] == "superadmin":
+            frm = "spaces s"
+        else:
+            frm = "spaces s JOIN space_members m ON m.space_id=s.id AND m.user_id=?"
+            params.append(user["id"])
+        where: list[str] = []
+        q = qp.get("q", "").strip()
+        if q:
+            where.append("(LOWER(s.name) LIKE ? ESCAPE '!' OR LOWER(s.description) LIKE ? ESCAPE '!')")
+            params += [self._like(q), self._like(q)]
+        scope = qp.get("scope", "all")
+        if scope == "owned":
+            where.append("s.owner_id=?")
+            params.append(user["id"])
+        elif scope == "shared":
+            where.append("s.owner_id<>?")
+            params.append(user["id"])
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        sort = {"name": "LOWER(s.name)", "created": "s.created_at"}.get(qp.get("sort", "name"), "LOWER(s.name)")
+        order = "DESC" if qp.get("order") == "desc" else "ASC"
+        total = self.db.one(f"SELECT COUNT(*) AS c FROM {frm}{clause}", params)["c"]
+        rows = self.db.query(
+            f"SELECT s.* FROM {frm}{clause} ORDER BY {sort} {order}, s.id LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        )
+        items = [self._space_item(s, user) for s in rows]
+        return _json({"spaces": items, "total": total, "limit": limit, "offset": offset})
+
+    def _space_item(self, s: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+        owner = self.db.one("SELECT username FROM users WHERE id=?", (s["owner_id"],))
+        return {
+            **s,
+            "owner": owner["username"] if owner else "",
+            "role": self.db.space_role(s["id"], user),
+            "members": self.db.one("SELECT COUNT(*) AS c FROM space_members WHERE space_id=?", (s["id"],))["c"],
+            "memories": self._count(s["id"]),
+        }
 
     @route("/spaces", ["POST"])
     async def create_space(self, request, user, body):
@@ -630,12 +709,45 @@ class ApiRoutes:
     async def get_space(self, request, user, body):
         space = self.d._space_or_404(request.path_params["sid"])
         role = self.d._role(space, user)
-        members = self.db.query(
-            "SELECT u.id, u.username, u.display_name, m.role FROM space_members m "
-            "JOIN users u ON u.id=m.user_id WHERE m.space_id=? ORDER BY m.role DESC, u.username",
-            (space["id"],),
+        return _json({"space": {**space, "role": role, "memories": self._count(space["id"])}})
+
+    @route("/spaces/{sid}/members", ["GET"])
+    async def list_members(self, request, user, body):
+        space = self.d._space_or_404(request.path_params["sid"])
+        self.d._role(space, user)
+        limit, offset = self._paging(request, 25)
+        params: list[Any] = [space["id"]]
+        clause = ""
+        q = request.query_params.get("q", "").strip()
+        if q:
+            clause = " AND (LOWER(u.username) LIKE ? ESCAPE '!' OR LOWER(u.display_name) LIKE ? ESCAPE '!')"
+            params += [self._like(q), self._like(q)]
+        role = request.query_params.get("role", "")
+        if role in {"owner", "member"}:
+            clause += " AND m.role=?"
+            params.append(role)
+        frm = "space_members m JOIN users u ON u.id=m.user_id WHERE m.space_id=?" + clause
+        total = self.db.one(f"SELECT COUNT(*) AS c FROM {frm}", params)["c"]
+        rows = self.db.query(
+            f"SELECT u.id, u.username, u.display_name, m.role FROM {frm} "
+            "ORDER BY CASE WHEN m.role='owner' THEN 0 ELSE 1 END, LOWER(u.username) LIMIT ? OFFSET ?",
+            [*params, limit, offset],
         )
-        return _json({"space": {**space, "role": role, "memories": self._count(space["id"])}, "members": members})
+        return _json({"members": rows, "total": total, "limit": limit, "offset": offset})
+
+    @route("/spaces/{sid}/import", ["POST"])
+    async def import_space(self, request, user, body):
+        space = self.d._space_or_404(request.path_params["sid"])
+        self.d._owner(space, user)
+        mode = body.get("mode", "skip")
+        if mode not in {"skip", "overwrite"}:
+            raise ApiError("mode must be skip or overwrite")
+        data = body.get("data")
+        if not isinstance(data, dict):
+            raise ApiError("data must be an export object")
+        result = self.d.spaces.store_for(space["id"]).import_data(data, on_conflict=mode)
+        self.db.audit(user["username"], "space_import", space["name"], _ip(request))
+        return _json({"result": result})
 
     @route("/spaces/{sid}", ["PATCH"])
     async def update_space(self, request, user, body):
@@ -702,14 +814,40 @@ class ApiRoutes:
 
     @route("/spaces/{sid}/memories", ["GET"])
     async def list_memories(self, request, user, body):
+        """Paginated + filtered browse. Query: ``q`` (+``expand``), ``category`` (csv, any), ``tags`` (csv, all),
+        ``min_importance``, ``sort`` (relevance|updated|created|importance|content|category), ``order``,
+        ``limit``, ``offset``, ``facets=1`` (adds category/tag counts)."""
         store = self._store(request, user)
-        q = request.query_params.get("q", "").strip()
-        limit = min(int(request.query_params.get("limit", 50)), 200)
+        qp = request.query_params
+        limit, offset = self._paging(request, 25)
+        cats, tags = self._csv(request, "category"), self._csv(request, "tags")
+        min_imp = self._int(request, "min_importance", 1, 1, 5)
+        q = qp.get("q", "").strip()
+        order = "asc" if qp.get("order") == "asc" else "desc"
+        sort = qp.get("sort") or ("relevance" if q else "updated")
+        capped = False
         if q:
-            items = [m.to_dict() for m in store.search(q, limit=limit)]
+            hits = store.search(q, tags=tags or None, min_importance=min_imp if min_imp > 1 else None,
+                                limit=500, expand=self._flag(request, "expand"))
+            capped = len(hits) >= 500
+            items = [m for m in hits if not cats or m.category in cats]
+            keys = {"updated": lambda m: m.updated_at, "created": lambda m: m.created_at,
+                    "importance": lambda m: m.importance, "content": lambda m: m.content.lower(),
+                    "category": lambda m: m.category.lower()}
+            if sort in keys:
+                items.sort(key=keys[sort], reverse=(order == "desc"))
+            total = len(items)
+            page = items[offset: offset + limit]
         else:
-            items = [m.to_dict() for m in store.list_all(limit=limit, offset=int(request.query_params.get("offset", 0)))]
-        return _json({"memories": items})
+            page, total = store.query_memories(
+                categories=cats, tags=tags, min_importance=min_imp if min_imp > 1 else None,
+                sort=sort if sort != "relevance" else "updated", order=order, limit=limit, offset=offset,
+            )
+        out: dict[str, Any] = {"memories": [m.to_dict() for m in page], "total": total,
+                               "limit": limit, "offset": offset, "capped": capped}
+        if self._flag(request, "facets"):
+            out["facets"] = store.facets()
+        return _json(out)
 
     @route("/spaces/{sid}/memories", ["POST"])
     async def create_memory(self, request, user, body):
@@ -801,7 +939,11 @@ class ApiRoutes:
 
     @route("/spaces/{sid}/trash", ["GET"])
     async def trash(self, request, user, body):
-        return _json({"trash": self._store(request, user).list_trash(limit=100)})
+        limit, offset = self._paging(request, 25)
+        rows, total = self._store(request, user).trash_page(
+            text=request.query_params.get("q", "").strip() or None, limit=limit, offset=offset
+        )
+        return _json({"trash": rows, "total": total, "limit": limit, "offset": offset})
 
     @route("/spaces/{sid}/trash/{mid}/restore", ["POST"])
     async def restore(self, request, user, body):
@@ -951,8 +1093,34 @@ class ApiRoutes:
 
     @route("/tokens", ["GET"])
     async def list_tokens(self, request, user, body):
-        rows = self.db.query("SELECT * FROM api_tokens WHERE owner_id=? ORDER BY created_at DESC", (user["id"],))
-        return _json({"tokens": [self._token_view(t) for t in rows]})
+        """Query: ``q`` (name/prefix), ``status`` (all|active|revoked|expired), ``sort``
+        (created|name|last_used|expires), ``order``, ``limit``, ``offset``."""
+        qp = request.query_params
+        limit, offset = self._paging(request, 25)
+        now = time.time()
+        where, params = ["owner_id=?"], [user["id"]]
+        q = qp.get("q", "").strip()
+        if q:
+            where.append("(LOWER(name) LIKE ? ESCAPE '!' OR LOWER(prefix) LIKE ? ESCAPE '!')")
+            params += [self._like(q), self._like(q)]
+        status = qp.get("status", "all")
+        if status == "active":
+            where.append("revoked=0 AND (expires_at IS NULL OR expires_at>?)")
+            params.append(now)
+        elif status == "revoked":
+            where.append("revoked=1")
+        elif status == "expired":
+            where.append("revoked=0 AND expires_at IS NOT NULL AND expires_at<=?")
+            params.append(now)
+        col = {"created": "created_at", "name": "LOWER(name)", "last_used": "last_used", "expires": "expires_at"}.get(
+            qp.get("sort", "created"), "created_at")
+        order = "ASC" if qp.get("order") == "asc" else "DESC"
+        clause = " WHERE " + " AND ".join(where)
+        total = self.db.one(f"SELECT COUNT(*) AS c FROM api_tokens{clause}", params)["c"]
+        rows = self.db.query(
+            f"SELECT * FROM api_tokens{clause} ORDER BY CASE WHEN {col} IS NULL THEN 1 ELSE 0 END, {col} {order}, id "
+            "LIMIT ? OFFSET ?", [*params, limit, offset])
+        return _json({"tokens": [self._token_view(t) for t in rows], "total": total, "limit": limit, "offset": offset})
 
     @route("/tokens", ["POST"])
     async def create_token(self, request, user, body):
@@ -1009,8 +1177,30 @@ class ApiRoutes:
     # ---------------------------------------------------------- superadmin #
     @route("/admin/users", ["GET"], admin=True)
     async def admin_users(self, request, user, body):
-        rows = self.db.query("SELECT * FROM users ORDER BY created_at")
-        return _json({"users": [_public_user(u) for u in rows]})
+        """Query: ``q`` (username/name/email), ``active`` (all|yes|no), ``twofa`` (all|on|off),
+        ``sort`` (created|username|last_login), ``order``, ``limit``, ``offset``."""
+        qp = request.query_params
+        limit, offset = self._paging(request, 25)
+        where, params = [], []
+        q = qp.get("q", "").strip()
+        if q:
+            where.append("(LOWER(username) LIKE ? ESCAPE '!' OR LOWER(display_name) LIKE ? ESCAPE '!' OR LOWER(email) LIKE ? ESCAPE '!')")
+            params += [self._like(q)] * 3
+        if qp.get("active") in {"yes", "no"}:
+            where.append("is_active=?")
+            params.append(1 if qp.get("active") == "yes" else 0)
+        if qp.get("twofa") in {"on", "off"}:
+            where.append("twofa_enabled=?")
+            params.append(1 if qp.get("twofa") == "on" else 0)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        col = {"created": "created_at", "username": "LOWER(username)", "last_login": "last_login"}.get(
+            qp.get("sort", "created"), "created_at")
+        order = "DESC" if qp.get("order") == "desc" else "ASC"
+        total = self.db.one(f"SELECT COUNT(*) AS c FROM users{clause}", params)["c"]
+        rows = self.db.query(
+            f"SELECT * FROM users{clause} ORDER BY CASE WHEN {col} IS NULL THEN 1 ELSE 0 END, {col} {order}, id LIMIT ? OFFSET ?",
+            [*params, limit, offset])
+        return _json({"users": [_public_user(u) for u in rows], "total": total, "limit": limit, "offset": offset})
 
     @route("/admin/users", ["POST"], admin=True)
     async def admin_create_user(self, request, user, body):
@@ -1180,7 +1370,73 @@ class ApiRoutes:
 
     @route("/admin/audit", ["GET"], admin=True)
     async def audit(self, request, user, body):
-        limit = min(int(request.query_params.get("limit", 100)), 500)
-        offset = int(request.query_params.get("offset", 0))
-        rows = self.db.query("SELECT * FROM audit_log ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset))
-        return _json({"audit": rows})
+        """Query: ``q`` (actor/action/target), ``actor``, ``action`` (exact), ``since`` / ``until`` (ISO date),
+        ``limit``, ``offset``, ``facets=1`` (adds distinct actions + actors)."""
+        qp = request.query_params
+        limit, offset = self._paging(request, 50, 500)
+        where, params = [], []
+        q = qp.get("q", "").strip()
+        if q:
+            where.append("(LOWER(actor) LIKE ? ESCAPE '!' OR LOWER(action) LIKE ? ESCAPE '!' OR LOWER(target) LIKE ? ESCAPE '!')")
+            params += [self._like(q)] * 3
+        if qp.get("actor"):
+            where.append("actor=?")
+            params.append(qp["actor"])
+        if qp.get("action"):
+            where.append("action=?")
+            params.append(qp["action"])
+        if qp.get("since"):
+            where.append("at>=?")
+            params.append(qp["since"])
+        if qp.get("until"):
+            where.append("at<=?")
+            params.append(qp["until"] + ("T23:59:59.999999" if len(qp["until"]) == 10 else ""))
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        total = self.db.one(f"SELECT COUNT(*) AS c FROM audit_log{clause}", params)["c"]
+        rows = self.db.query(f"SELECT * FROM audit_log{clause} ORDER BY id DESC LIMIT ? OFFSET ?", [*params, limit, offset])
+        out: dict[str, Any] = {"audit": rows, "total": total, "limit": limit, "offset": offset}
+        if self._flag(request, "facets"):
+            out["facets"] = {
+                "actions": [r["action"] for r in self.db.query("SELECT DISTINCT action FROM audit_log ORDER BY action")][:200],
+                "actors": [r["actor"] for r in self.db.query("SELECT DISTINCT actor FROM audit_log ORDER BY actor")][:200],
+            }
+        return _json(out)
+
+    @route("/admin/system-settings/migrate", ["POST"], admin=True)
+    async def system_migrate(self, request, user, body):
+        ran = await asyncio.to_thread(self.db.run_migrations)
+        self.db.audit(user["username"], "migrations_run", json.dumps(ran), _ip(request))
+        return _json({"ran": ran, "migrations": self.db.migration_info()})
+
+    @route("/admin/export", ["POST"], admin=True)
+    async def export_all(self, request, user, body):
+        """Engine-neutral JSON export (works for SQLite, PostgreSQL and MySQL). Needs your password."""
+        self._confirm(user, body)
+        include = body.get("include") or ["users", "tokens", "settings", "memories"]
+        payload = await asyncio.to_thread(
+            portability.export_instance, self.db, self.d.spaces, [str(i) for i in include], __version__
+        )
+        self.db.audit(user["username"], "export", ",".join(payload["include"]), _ip(request))
+        name = portability.new_export_name(self.db.backend.engine)
+        return Response(
+            json.dumps(payload, ensure_ascii=False),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{name}"', "X-Export-Name": name},
+        )
+
+    @route("/admin/import", ["POST"], admin=True)
+    async def import_all(self, request, user, body):
+        """Import an export file into the CURRENT database. ``mode`` skip|overwrite; ``dry_run`` previews."""
+        dry = bool(body.get("dry_run"))
+        if not dry:
+            self._confirm(user, body)
+        try:
+            report = await asyncio.to_thread(
+                portability.import_instance, self.db, self.d.spaces, body.get("data"),
+                str(body.get("mode", "skip")), dry,
+            )
+        except portability.PortError as exc:
+            raise ApiError(str(exc)) from exc
+        if not dry:
+            self.db.audit(user["username"], "import", report["mode"], _ip(request))
+        return _json({"report": report})

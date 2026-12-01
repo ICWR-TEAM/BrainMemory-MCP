@@ -839,6 +839,115 @@ class MemoryStore:
             ).fetchall()
         return [_row_to_memory(r) for r in rows]
 
+    # -- paginated / filtered browsing (dashboard) ------------------------- #
+
+    _SORTS = {
+        "importance": "importance",
+        "updated": "updated_at",
+        "created": "created_at",
+        "content": "content COLLATE NOCASE",
+        "category": "category COLLATE NOCASE",
+    }
+
+    @staticmethod
+    def _like(text: str) -> str:
+        return "%" + text.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+
+    def query_memories(
+        self,
+        *,
+        categories: Iterable[str] | None = None,
+        tags: Iterable[str] | None = None,
+        min_importance: int | None = None,
+        ids: Iterable[str] | None = None,
+        text: str | None = None,
+        sort: str = "updated",
+        order: str = "desc",
+        limit: int = 25,
+        offset: int = 0,
+    ) -> tuple[list[Memory], int]:
+        """Filter + sort + paginate memories in SQL. Returns ``(page, total)``.
+
+        ``tags`` must all match, ``categories`` is any-of, ``ids`` restricts to
+        a set (e.g. full-text hits), ``text`` is a plain substring match.
+        """
+        where: list[str] = []
+        params: list[Any] = []
+        cats = [c for c in (categories or []) if c]
+        if cats:
+            where.append("category IN (%s)" % ",".join("?" * len(cats)))
+            params += cats
+        if min_importance:
+            where.append("importance >= ?")
+            params.append(max(1, min(5, int(min_importance))))
+        for t in tags or []:
+            if t:
+                where.append("tags LIKE ? ESCAPE '!'")
+                params.append(self._like(json.dumps(t)))
+        if ids is not None:
+            id_list = list(ids)
+            if not id_list:
+                return [], 0
+            where.append("id IN (%s)" % ",".join("?" * len(id_list)))
+            params += id_list
+        if text:
+            where.append("(content LIKE ? ESCAPE '!' OR tags LIKE ? ESCAPE '!')")
+            params += [self._like(text), self._like(text)]
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        col = self._SORTS.get(sort, "updated_at")
+        direction = "ASC" if str(order).lower() == "asc" else "DESC"
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) AS c FROM memories" + clause, params).fetchone()["c"]
+            rows = conn.execute(
+                f"SELECT * FROM memories{clause} ORDER BY {col} {direction}, id LIMIT ? OFFSET ?",
+                [*params, max(1, int(limit)), max(0, int(offset))],
+            ).fetchall()
+        return [_row_to_memory(r) for r in rows], int(total)
+
+    def facets(self, *, top_tags: int = 60) -> dict[str, Any]:
+        """Category and tag counts for building filter UIs."""
+        with self._connect() as conn:
+            cats = {
+                r["category"]: r["c"]
+                for r in conn.execute(
+                    "SELECT category, COUNT(*) AS c FROM memories GROUP BY category ORDER BY c DESC"
+                ).fetchall()
+            }
+            counts: dict[str, int] = {}
+            for r in conn.execute("SELECT tags FROM memories").fetchall():
+                for t in json.loads(r["tags"]) if r["tags"] else []:
+                    counts[t] = counts.get(t, 0) + 1
+        top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[: max(1, top_tags)]
+        return {"categories": cats, "tags": dict(top)}
+
+    def trash_page(
+        self, *, text: str | None = None, limit: int = 25, offset: int = 0
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Paginated trash listing (newest first) with optional substring filter."""
+        clause, params = "", []
+        if text:
+            clause = " WHERE payload LIKE ? ESCAPE '!'"
+            params = [self._like(text)]
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) AS c FROM memory_trash" + clause, params).fetchone()["c"]
+            rows = conn.execute(
+                f"SELECT * FROM memory_trash{clause} ORDER BY deleted_at DESC LIMIT ? OFFSET ?",
+                [*params, max(1, int(limit)), max(0, int(offset))],
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            payload = json.loads(r["payload"])
+            out.append(
+                {
+                    "id": r["id"],
+                    "deleted_at": r["deleted_at"],
+                    "memory": payload.get("memory", {}),
+                    "details": len(payload.get("details", [])),
+                    "links": len(payload.get("links", [])),
+                }
+            )
+        return out, int(total)
+
     def update(
         self,
         memory_id: str,

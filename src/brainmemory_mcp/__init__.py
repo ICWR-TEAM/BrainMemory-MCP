@@ -26,6 +26,10 @@ Since v0.10.0 expanded to **15 tools** with 3 new capabilities:
 - ``restore_memories`` : soft delete trash, version history & rollback
 - ``transfer_memories`` : inline upload/download, file migration & database backup
 
+Since v0.17.0 every dashboard list is paginated and filtered by the backend, all forms carry
+labels, database/SMTP forms show only the fields that apply, and the whole instance can be
+exported/imported as engine-neutral JSON (SQLite <-> PostgreSQL <-> MySQL).
+
 Since v0.16.0 the dashboard shows the memory graph as an interactive, dependency-free
 3D view (drag/zoom/click) with server-side filters (search, category, tags, importance,
 relation, focus + depth, limit).
@@ -79,7 +83,7 @@ to serve over HTTP + SSE. Memory is persisted locally under
 
 from __future__ import annotations
 
-__version__ = "0.16.1"
+__version__ = "0.17.0"
 
 from .memory import (
     Memory,

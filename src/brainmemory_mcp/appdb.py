@@ -394,17 +394,34 @@ class AppDB:
         return rows[0] if rows else None
 
     def migration_info(self) -> dict[str, Any]:
-        latest = self._migrations_for(self.backend)[-1][0]
+        migs = self._migrations_for(self.backend)
+        all_v = [m[0] for m in migs]
+        applied = self.backend.applied()
+        sys_applied = SqliteBackend(self.system.path).applied()
+        sys_all = [m[0] for m in _SYSTEM_MIGRATIONS]
         return {
-            "system.db": {"applied": SqliteBackend(self.system.path).applied(), "latest": _SYSTEM_MIGRATIONS[-1][0]},
+            "system.db": {
+                "applied": sys_applied,
+                "latest": sys_all[-1],
+                "pending": [v for v in sys_all if v not in sys_applied],
+                "engine": "sqlite",
+                "target": f"sqlite:{self.system.path}",
+            },
             "app database": {
                 "engine": self.backend.engine,
                 "target": self.backend.describe(),
-                "applied": self.backend.applied(),
-                "latest": latest,
+                "applied": applied,
+                "latest": all_v[-1],
+                "pending": [v for v in all_v if v not in applied],
                 "fallback_reason": self.fallback_reason,
             },
         }
+
+    def run_migrations(self) -> dict[str, Any]:
+        """Apply any pending migrations to both databases; returns what ran."""
+        ran_app = self.backend.migrate(self._migrations_for(self.backend))
+        ran_sys = SqliteBackend(self.system.path).migrate(_SYSTEM_MIGRATIONS)
+        return {"app database": ran_app, "system.db": ran_sys}
 
     # -- seed --------------------------------------------------------------- #
     def seed(self) -> None:

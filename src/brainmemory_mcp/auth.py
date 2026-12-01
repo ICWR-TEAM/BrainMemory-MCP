@@ -40,10 +40,9 @@ def verify_password(password: str, stored: str | None) -> bool:
 
 
 def validate_password_strength(password: str) -> str | None:
+    """Only a minimum length is enforced (no upper-case / digit requirement)."""
     if len(password) < 8:
         return "password must be at least 8 characters"
-    if password.lower() == password or not any(c.isdigit() for c in password):
-        return "password must contain an uppercase letter and a digit"
     return None
 
 

@@ -315,6 +315,7 @@ Polished black (`#000`) & white UI that is fully responsive, with a show/hide si
 | ![Mobile](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/11-mobile.png) | ![Mobile menu](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/12-mobile-menu.png) |
 | ![3D graph](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/13-graph-3d.png) | ![3D graph selected](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/14-graph-3d-selected.png) |
 | ![3D graph focus](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/15-graph-3d-focus.png) | ![3D graph mobile](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/16-graph-3d-mobile.png) |
+| ![System settings: PostgreSQL](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/17-system-settings-postgresql.png) | |
 
 Databases are created and migrated automatically on first start. Use HTTPS through a
 reverse proxy when exposing the server.
@@ -344,6 +345,36 @@ also be forced with `BRAINMEMORY_<SETTING>` env vars (e.g. `BRAINMEMORY_DB_ENGIN
 
 > Memory *content* (the knowledge graph and FTS5/BM25 search) stays in per-space SQLite files
 > under the data directory on every setup; only the application data moves to PostgreSQL/MySQL.
+
+### Lists, filters and pagination
+
+Every list in the dashboard (memories, trash, memory spaces, members, API tokens, users, audit log,
+sessions) is paginated and filtered **by the server** (`limit`/`offset` + `total` in every response),
+so it stays fast with thousands of rows. Each list has its own filters and sorting, for example:
+
+| List | Filters |
+|------|---------|
+| Memories | full-text search, categories, tags, minimum importance, sort |
+| Trash | text search |
+| Memory spaces | search, owned / shared, sort |
+| API tokens | search, active / expired / revoked, sort |
+| Users | search, active, two-factor, sort |
+| Audit log | search, action, actor, from/to date |
+
+Tip: press **/** to jump to the search box. Settings forms only show the fields that apply (a SQLite
+database needs just a file path; PostgreSQL/MySQL show host, port, user ...; the SMTP form appears only
+when email 2FA is enabled).
+
+### Export / import (JSON, any database)
+
+*Superadmin -> System Settings -> Backup, export and import* writes one engine-neutral JSON file
+(users, spaces, members, API tokens, site settings, optional audit log and the memory content of every
+space). Import it into a SQLite, PostgreSQL or MySQL instance (switch the database first, then import) with
+**skip** or **overwrite** semantics and a **dry-run preview**. Existing API tokens and logins keep working
+because their hashes are preserved. Secrets that cannot move (database password, JWT secret, SMTP
+password) are never exported. Each memory space also has its own *Export / import* in its Settings tab.
+
+Passwords only need to be at least 8 characters (no upper-case or digit rule).
 
 ### Docker Compose
 

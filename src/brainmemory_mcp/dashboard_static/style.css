@@ -203,3 +203,42 @@ body.light .toast{box-shadow:0 8px 24px rgba(0,0,0,.18)}
   th,td{padding:9px 8px}
 }
 @media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}
+
+/* ---------- forms: labelled fields, columns, hints ---------- */
+.fld{margin-bottom:14px;min-width:0}
+.fld>label{margin:0 0 6px}
+.hint{display:block;color:var(--mut);font-size:12px;margin-top:5px;line-height:1.4}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:0 16px;align-items:start}
+.row.tight{gap:6px}
+h4{margin:6px 0 10px;font-size:13px;font-weight:600;letter-spacing:.02em}
+.subcard{border:1px dashed var(--bd2);border-radius:var(--r-sm);padding:16px;margin-top:14px}
+.subcard h4{margin-top:0}
+.pw{position:relative}
+.pw input{padding-right:70px}
+.pw .eye{position:absolute;right:6px;top:50%;transform:translateY(-50%)}
+.chk{display:flex;gap:10px;align-items:flex-start;margin:0;color:var(--fg);font-size:14px;cursor:pointer}
+.chk input{margin-top:3px;flex:none}
+.checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px 16px;margin-bottom:14px}
+input[type=file]{padding:7px}
+
+/* ---------- list view: filter bar, table, pager ---------- */
+.lv-bar{display:flex;gap:2px 14px;flex-wrap:wrap;align-items:flex-end;margin-bottom:8px}
+.lv-bar>.fld{flex:1 1 170px;max-width:320px}
+.lv-bar>.fld.wide{flex:1 1 100%;max-width:none}
+.lv-body{transition:opacity .15s}
+.lv-body.loading{opacity:.45;pointer-events:none}
+.empty{padding:28px 10px;text-align:center;color:var(--mut)}
+.pager{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px;padding-top:12px;border-top:1px solid var(--bd);font-size:13px}
+.pager .pg{color:var(--mut);padding:0 6px}
+.pager select.size{width:auto;padding:4px 28px 4px 10px;font-size:12.5px}
+.badge{display:inline-block;padding:1px 9px;border:1px solid var(--bd2);border-radius:999px;font-size:11.5px;font-weight:500;white-space:nowrap}
+.badge.ok{border-color:var(--fg)}
+.badge.warn{border-style:dashed}
+.badge.bad{border-color:var(--danger);color:var(--danger)}
+.pick{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--bd)}
+.pick select.acc{width:auto;min-width:130px}
+@media (max-width:640px){
+  .lv-bar>.fld{flex:1 1 100%;max-width:none}
+  .pager{justify-content:center}
+  .pick{flex-wrap:wrap}
+}
