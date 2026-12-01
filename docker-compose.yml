@@ -11,3 +11,29 @@ services:
       BRAINMEMORY_SECRET_KEY: ${BRAINMEMORY_SECRET_KEY:-}
     volumes:
       - ./data:/data
+
+  # Optional databases for the dashboard's System Settings -> Database.
+  # Start with:  docker compose --profile postgres up -d   (or --profile mysql)
+  # Then in the dashboard use host "postgres" / "mysql" and the credentials below.
+  postgres:
+    profiles: ["postgres"]
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: brainmemory
+      POSTGRES_USER: brainmemory
+      POSTGRES_PASSWORD: ${BRAINMEMORY_DB_PASSWORD:-change-me}
+    volumes:
+      - ./data-postgres:/var/lib/postgresql/data
+
+  mysql:
+    profiles: ["mysql"]
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: brainmemory
+      MYSQL_USER: brainmemory
+      MYSQL_PASSWORD: ${BRAINMEMORY_DB_PASSWORD:-change-me}
+      MYSQL_ROOT_PASSWORD: ${BRAINMEMORY_DB_PASSWORD:-change-me}
+    volumes:
+      - ./data-mysql:/var/lib/mysql

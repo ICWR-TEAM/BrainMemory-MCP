@@ -3,7 +3,7 @@ ENV PYTHONUNBUFFERED=1 BRAINMEMORY_HOME=/data BRAINMEMORY_HOST=0.0.0.0 BRAINMEMO
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir . && useradd -m -u 1000 bm && mkdir /data && chown bm /data
+RUN pip install --no-cache-dir '.[all-databases]' && useradd -m -u 1000 bm && mkdir /data && chown bm /data
 USER bm
 VOLUME /data
 EXPOSE 8765

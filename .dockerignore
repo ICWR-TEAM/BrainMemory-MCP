@@ -6,3 +6,5 @@ tests
 __pycache__
 *.pyc
 .env
+data-postgres
+data-mysql

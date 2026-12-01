@@ -44,8 +44,8 @@ def admin_session(client, pw):
 
 def test_migration_on_empty_db_and_seed(tmp_path):
     db = AppDB(tmp_path)
-    assert db.migrated == [1]
-    assert migration_status(tmp_path)["app.db"]["applied"] == [1]
+    assert db.migrated == [1, 2]
+    assert migration_status(tmp_path)["app.db"]["applied"] == [1, 2]
     assert db.find_space("default") is not None
     assert db.superadmin()["username"] == "admin"
 

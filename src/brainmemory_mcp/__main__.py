@@ -105,12 +105,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.reset_admin or args.migrate_status:
         from pathlib import Path
 
-        from .appdb import AppDB, migration_status
+        from .appdb import AppDB
 
         base = Path(args.data_dir) if args.data_dir else default_data_dir()
         db = AppDB(base)
         if args.migrate_status:
-            print(json.dumps(migration_status(base), indent=2))
+            print(json.dumps(db.migration_info(), indent=2))
         if args.reset_admin:
             password = db.reset_admin(disable_2fa=args.disable_2fa)
             print(f"superadmin 'admin' password reset to: {password}\n(change it at next login)")

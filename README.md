@@ -306,8 +306,34 @@ Black & white UI, hash routing (`/#/memory/{id}`, `/#/access/{id}`, ...), JWT lo
 | ![Graph](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/05-memory-graph.png) | ![Access](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/06-access.png) |
 | ![Users](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/07-users.png) | ![Site settings](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/08-site-settings.png) |
 
-Databases are created and migrated automatically (`app.db`, `system.db`) on first
-start. Use HTTPS through a reverse proxy when exposing the server.
+Databases are created and migrated automatically on first start. Use HTTPS through a
+reverse proxy when exposing the server.
+
+### Databases: SQLite, PostgreSQL, MySQL (v0.15.0)
+
+The application database (users, spaces, tokens, site settings, audit) defaults to
+SQLite (`app.db`) and can be switched **live, without a restart**, from
+*Superadmin → System Settings → Database*:
+
+```bash
+pip install 'brainmemory-mcp[postgres]'   # PostgreSQL driver (psycopg 3)
+pip install 'brainmemory-mcp[mysql]'      # MySQL / MariaDB driver (PyMySQL)
+```
+
+1. Fill the engine, host, port, database, user, password, SSL mode and press **Test connection**
+   (checks login, server version and `CREATE TABLE` permission).
+2. Optionally tick **Copy existing data** (target must be empty; row counts are verified).
+3. Confirm with your superadmin password and press **Save & Apply**. The new database is
+   migrated first and swapped in atomically; on any error the old one keeps serving.
+   Without *copy*, an empty target is seeded with your current superadmin (same login).
+
+Settings are stored in `system.db` (always SQLite, applied live; the DB password is encrypted).
+If the configured database is unreachable at startup the server falls back to the local
+SQLite `app.db` and shows the reason, so you can never be locked out. Every setting can
+also be forced with `BRAINMEMORY_<SETTING>` env vars (e.g. `BRAINMEMORY_DB_ENGINE`).
+
+> Memory *content* (the knowledge graph and FTS5/BM25 search) stays in per-space SQLite files
+> under the data directory on every setup; only the application data moves to PostgreSQL/MySQL.
 
 ### Docker Compose
 
@@ -317,7 +343,9 @@ docker compose up -d --build
 ```
 
 The service uses `restart: unless-stopped`, stores data in `./data`, and listens on
-port 8765 (dashboard at `http://localhost:8765/`).
+port 8765 (dashboard at `http://localhost:8765/`). The image includes both database drivers;
+`docker compose --profile postgres up -d` (or `--profile mysql`) also starts a database you can
+select in System Settings (host `postgres` / `mysql`, db/user `brainmemory`, password from `.env`).
 
 ### Configuration
 

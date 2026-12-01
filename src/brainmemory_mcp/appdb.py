@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 import secrets
 import sqlite3
-import threading
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .auth import decrypt_secret, encrypt_secret, hash_password
+from .dbbackend import ENGINES, Backend, ServerBackend, SqliteBackend, server_ddl
 
 DEFAULT_SPACE_ID = "default"
 
@@ -32,7 +32,6 @@ SYSTEM_DEFAULTS: dict[str, str] = {
     "db_user": "",
     "db_password": "",
     "db_ssl_mode": "",
-    "db_pool_size": "5",
     "db_timeout": "30",
     "log_level": "info",
     "token_default_days": "90",
@@ -158,7 +157,21 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 """,
     ),
+    (
+        2,
+        "site_settings_skey_svalue",
+        """
+ALTER TABLE site_settings RENAME COLUMN "key" TO skey;
+ALTER TABLE site_settings RENAME COLUMN "value" TO svalue;
+""",
+    ),
 ]
+
+
+def server_migrations(engine: str) -> list[tuple[int, str, str]]:
+    """PostgreSQL/MySQL: one full-schema migration (+ no-op to align with SQLite v2)."""
+    return [(1, "initial", server_ddl(engine)), (2, "site_settings_skey_svalue", "SELECT 1;\n")]
+
 
 _SYSTEM_MIGRATIONS: list[tuple[int, str, str]] = [
     (
@@ -175,33 +188,8 @@ CREATE TABLE IF NOT EXISTS system_settings (
 
 
 def _migrate(path: Path, migrations: list[tuple[int, str, str]]) -> list[int]:
-    """Apply pending migrations; return the versions applied."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
-    applied: list[int] = []
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
-        )
-        done = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
-        for version, name, sql in migrations:
-            if version in done:
-                continue
-            for stmt in [s for s in sql.split(";\n") if s.strip()]:
-                conn.execute(stmt)
-            conn.execute(
-                "INSERT INTO schema_migrations VALUES (?,?,?)", (version, name, utcnow())
-            )
-            applied.append(version)
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
-    return applied
+    """Apply pending migrations to a SQLite file; return the versions applied."""
+    return SqliteBackend(path).migrate(migrations)
 
 
 def migration_status(data_dir: Path) -> dict[str, Any]:
@@ -287,51 +275,160 @@ class SystemSettings:
 
 
 class AppDB:
-    """Thin sqlite3 wrapper for the application database."""
+    """Application database facade over a pluggable backend (SQLite/PostgreSQL/MySQL)."""
 
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = Path(data_dir)
-        self.path = self.data_dir / "app.db"
-        self._lock = threading.RLock()
-        self.migrated = _migrate(self.path, _MIGRATIONS)
         self.system = SystemSettings(self.data_dir)
+        self.fallback_reason: str | None = None
+        self.backend: Backend = self._open_backend()
+        self.migrated = self.backend.migrate(self._migrations_for(self.backend))
         self.seed()
 
-    # -- low level ---------------------------------------------------------- #
-    def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+    # -- backend selection / hot swap -------------------------------------- #
+    @property
+    def path(self) -> Path | None:
+        return getattr(self.backend, "path", None)
 
+    def _cfg(self, overrides: dict[str, str] | None = None) -> dict[str, str]:
+        cfg = {k: self.system.get(k) for k in SYSTEM_DEFAULTS if k.startswith("db_")}
+        cfg.update({k: str(v) for k, v in (overrides or {}).items() if k in cfg})
+        return cfg
+
+    def make_backend(self, overrides: dict[str, str] | None = None) -> Backend:
+        cfg = self._cfg(overrides)
+        engine = cfg.get("db_engine") or "sqlite"
+        if engine not in ENGINES:
+            raise ValueError(f"unknown database engine: {engine}")
+        if engine == "sqlite":
+            return SqliteBackend(Path(cfg.get("db_path") or self.data_dir / "app.db"))
+        return ServerBackend(engine, cfg)
+
+    @staticmethod
+    def _migrations_for(backend: Backend) -> list[tuple[int, str, str]]:
+        return _MIGRATIONS if backend.engine == "sqlite" else server_migrations(backend.engine)
+
+    def _open_backend(self) -> Backend:
+        try:
+            backend = self.make_backend()
+            backend.query("SELECT 1")
+            return backend
+        except Exception as exc:  # unreachable DB must never lock the admin out
+            import sys
+
+            self.fallback_reason = f"{type(exc).__name__}: {exc}"
+            print(
+                f"WARNING: configured database unavailable ({self.fallback_reason}); "
+                "falling back to the local SQLite app.db",
+                file=sys.stderr,
+                flush=True,
+            )
+            return SqliteBackend(self.data_dir / "app.db")
+
+    def test_connection(self, overrides: dict[str, str]) -> dict[str, Any]:
+        backend = self.make_backend(overrides)
+        if isinstance(backend, ServerBackend):
+            info = backend.probe()
+        else:
+            backend.query("SELECT 1")
+            info = {"version": "sqlite " + __import__("sqlite3").sqlite_version, "can_create_tables": True}
+        info["target"] = backend.describe()
+        return info
+
+    _COPY_ORDER = (
+        "users", "spaces", "space_members", "api_tokens", "token_spaces",
+        "refresh_tokens", "twofa_codes", "site_settings", "audit_log",
+    )
+
+    def _counts(self, backend: Backend) -> dict[str, int]:
+        return {t: backend.query(f"SELECT COUNT(*) AS c FROM {t}")[0]["c"] for t in self._COPY_ORDER}
+
+    def switch_backend(self, overrides: dict[str, str], copy_data: bool = False) -> dict[str, Any]:
+        """Migrate a new database and atomically start using it.
+
+        The old backend keeps serving until the new one is fully ready; on any
+        error nothing changes. With ``copy_data`` the (empty) target receives all
+        rows; otherwise an empty target is seeded with the current superadmin
+        (same id/username/password) so nobody is locked out.
+        """
+        new = self.make_backend(overrides)
+        old = self.backend
+        migs = self._migrations_for(new)
+        new.migrate(migs)
+        target_has_users = new.query("SELECT COUNT(*) AS c FROM users")[0]["c"] > 0
+        summary: dict[str, Any] = {"target": new.describe(), "copied": False, "seeded": False}
+        if copy_data:
+            if target_has_users:
+                raise ValueError("target database is not empty; refusing to copy over existing data")
+            for table in self._COPY_ORDER:
+                for row in old.query(f"SELECT * FROM {table}"):
+                    if table == "audit_log":
+                        row.pop("id", None)
+                    if table == "site_settings":
+                        row = {"skey": row["skey"], "svalue": row["svalue"]}
+                    cols = list(row)
+                    new.execute(
+                        f"INSERT INTO {table}({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                        [row[c] for c in cols],
+                    )
+            src, dst = self._counts(old), self._counts(new)
+            if src != dst:
+                raise RuntimeError(f"row-count mismatch after copy: {src} vs {dst}")
+            summary.update(copied=True, counts=dst)
+        elif not target_has_users:
+            self._seed_into(new, template=self.superadmin())
+            summary["seeded"] = True
+        self.backend = new  # atomic swap; in-flight requests finish on the old object
+        self.fallback_reason = None
+        return summary
+
+    # -- low level ---------------------------------------------------------- #
     def execute(self, sql: str, params: Iterable[Any] = ()) -> int:
-        with self._lock, self._conn() as conn:
-            cur = conn.execute(sql, tuple(params))
-            return cur.rowcount
+        return self.backend.execute(sql, params)
 
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[dict[str, Any]]:
-        with self._lock, self._conn() as conn:
-            return [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
+        return self.backend.query(sql, params)
 
     def one(self, sql: str, params: Iterable[Any] = ()) -> dict[str, Any] | None:
         rows = self.query(sql, params)
         return rows[0] if rows else None
 
+    def migration_info(self) -> dict[str, Any]:
+        latest = self._migrations_for(self.backend)[-1][0]
+        return {
+            "system.db": {"applied": SqliteBackend(self.system.path).applied(), "latest": _SYSTEM_MIGRATIONS[-1][0]},
+            "app database": {
+                "engine": self.backend.engine,
+                "target": self.backend.describe(),
+                "applied": self.backend.applied(),
+                "latest": latest,
+                "fallback_reason": self.fallback_reason,
+            },
+        }
+
     # -- seed --------------------------------------------------------------- #
     def seed(self) -> None:
-        if self.one("SELECT id FROM users WHERE role='superadmin'") is None:
-            self.execute(
-                "INSERT INTO users(id,username,password_hash,display_name,role,"
-                "must_change_password,created_at) VALUES(?,?,?,?,?,?,?)",
-                (new_id(), "admin", "", "Administrator", "superadmin", 1, utcnow()),
+        self._seed_into(self.backend)
+
+    def _seed_into(self, backend: Backend, template: dict[str, Any] | None = None) -> None:
+        t = template or {}
+        if not backend.query("SELECT id FROM users WHERE role='superadmin'"):
+            backend.execute(
+                "INSERT INTO users(id,username,password_hash,display_name,email,role,"
+                "must_change_password,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    t.get("id") or new_id(), t.get("username", "admin"), t.get("password_hash", ""),
+                    t.get("display_name", "Administrator"), t.get("email", ""), "superadmin",
+                    t.get("must_change_password", 1), t.get("created_at") or utcnow(),
+                ),
             )
-        admin = self.superadmin()
-        if self.one("SELECT id FROM spaces WHERE id=?", (DEFAULT_SPACE_ID,)) is None:
-            self.execute(
+        admin = backend.query("SELECT * FROM users WHERE role='superadmin'")[0]
+        if not backend.query("SELECT id FROM spaces WHERE id=?", (DEFAULT_SPACE_ID,)):
+            backend.execute(
                 "INSERT INTO spaces(id,name,description,owner_id,created_at) VALUES(?,?,?,?,?)",
                 (DEFAULT_SPACE_ID, "default", "Default memory space", admin["id"], utcnow()),
             )
-            self.execute(
+            backend.execute(
                 "INSERT OR IGNORE INTO space_members VALUES(?,?,?)",
                 (DEFAULT_SPACE_ID, admin["id"], "owner"),
             )
@@ -369,7 +466,7 @@ class AppDB:
 
     # -- site settings ------------------------------------------------------ #
     def site_get(self, key: str) -> str:
-        row = self.one("SELECT value FROM site_settings WHERE key=?", (key,))
+        row = self.one("SELECT svalue AS value FROM site_settings WHERE skey=?", (key,))
         if row is None:
             return SITE_DEFAULTS.get(key, "")
         return decrypt_secret(row["value"], self.data_dir) if key in SITE_SECRETS else row["value"]
@@ -387,11 +484,7 @@ class AppDB:
         if key not in SITE_DEFAULTS:
             raise ValueError(f"unknown site setting: {key}")
         stored = encrypt_secret(value, self.data_dir) if key in SITE_SECRETS and value else value
-        self.execute(
-            "INSERT INTO site_settings(key,value) VALUES(?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, stored),
-        )
+        self.backend.upsert_kv("site_settings", "skey", "svalue", key, stored)
 
     def site_view(self) -> dict[str, Any]:
         out: dict[str, Any] = {}

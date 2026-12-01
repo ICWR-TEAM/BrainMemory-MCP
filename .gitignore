@@ -29,3 +29,5 @@ env/
 # local runtime data / secrets
 data/
 .env
+data-postgres/
+data-mysql/

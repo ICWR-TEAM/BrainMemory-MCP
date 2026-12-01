@@ -11,7 +11,7 @@
       else if (k === "class") el.className = v;
       else if (v !== false && v != null) el.setAttribute(k, v === true ? "" : v);
     }
-    for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : document.createTextNode(kid));
+    for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : document.createTextNode(kid));
     return el;
   }
   const $ = (t, a, ...k) => h(t, a, ...k);
@@ -240,10 +240,24 @@
       $("button", { onclick: () => guard(out, async () => { await api("/admin/site-settings", { method: "PUT", body: { settings: collect() } }); const c = await api("/public/config"); S.cfg = c; msg(out, "Saved"); }) }, "Save settings"), out]);
   }
   async function systemSettings() {
-    const d = await api("/admin/system-settings"); const out = $("div"); const f = {};
-    const keys = Object.keys(d.settings);
-    const rows = keys.map((k) => { const v = d.settings[k]; const el = k === "db_engine" ? $("select", {}, ["sqlite", "postgresql", "mysql"].map((o) => $("option", { value: o, selected: v.value === o }, o + (d.supported_engines.includes(o) ? "" : " (coming in v0.15)")))) : $("input", { type: "password" === (k === "db_password" ? "password" : "") ? "password" : "text", value: v.value != null ? v.value : "", placeholder: v.set ? "(stored)" : "", disabled: v.locked }); f[k] = el; return field(k + (v.locked ? " (locked by env)" : ""), el); });
-    shell("/superadmin/system-settings", "System Settings", [$("div", { class: "card" }, $("p", { class: "mut" }, "Stored in system.db and applied live - no restart needed. Data dir: " + d.data_dir), rows, $("div", { style: "margin-top:10px" }, $("button", { onclick: () => guard(out, async () => { await api("/admin/system-settings", { method: "PUT", body: { settings: Object.fromEntries(Object.entries(f).filter(([, v]) => !v.disabled).map(([k, v]) => [k, v.value])) } }); msg(out, "Saved"); }) }, "Save"), " ", $("button", { class: "danger", onclick: () => guard(out, async () => { if (confirm("Rotating the JWT secret logs everyone out.")) { await api("/admin/system-settings/rotate-jwt", { method: "POST" }); logout(); } }) }, "Rotate JWT secret")), out),
+    const d = await api("/admin/system-settings"); const out = $("div"); const dbOut = $("div"); const f = {}; const S2 = d.settings;
+    const DB = ["db_engine", "db_path", "db_host", "db_port", "db_name", "db_user", "db_password", "db_ssl_mode", "db_timeout"];
+    const input = (k) => { const v = S2[k]; let el;
+      if (k === "db_engine") el = $("select", {}, d.supported_engines.map((o) => $("option", { value: o, selected: v.value === o }, o)));
+      else el = $("input", { type: k === "db_password" ? "password" : "text", value: v.value != null ? v.value : "", placeholder: v.set ? "(stored - leave blank to keep)" : "", disabled: v.locked });
+      f[k] = el; return field(k + (v.locked ? " (locked by env)" : ""), el); };
+    const dbVals = () => ({ settings: Object.fromEntries(DB.map((k) => [k, f[k].value])) });
+    const pw = $("input", { type: "password", placeholder: "Your superadmin password (to confirm)" }); const copy = $("input", { type: "checkbox", style: "width:auto" });
+    const other = Object.keys(S2).filter((k) => !DB.includes(k)); const g = {};
+    const info = d.migrations["app database"];
+    shell("/superadmin/system-settings", "System Settings", [
+      $("div", { class: "card" }, $("h3", {}, "Database"), $("p", { class: "mut" }, "Active: " + info.target + (info.fallback_reason ? "  - FALLBACK: " + info.fallback_reason : "") + ". Memory content stays in per-space SQLite files; this database holds users, spaces, tokens, settings and audit. Data dir: " + d.data_dir),
+        DB.map(input),
+        $("div", { class: "row", style: "margin-top:10px" }, $("button", { class: "ghost", onclick: () => guard(dbOut, async () => { const r = await api("/admin/system-settings/test", { method: "POST", body: dbVals() }); msg(dbOut, "OK - " + r.version + " (" + r.target + "), can create tables: " + r.can_create_tables); }) }, "Test connection")),
+        $("div", { class: "row", style: "margin-top:10px" }, copy, $("span", {}, "Copy existing data to the new database (target must be empty)")),
+        $("div", { class: "row", style: "margin-top:10px" }, pw, $("button", { class: "danger", onclick: () => guard(dbOut, async () => { if (!confirm("Switch the application database now? The old one is kept untouched.")) return; const r = await api("/admin/system-settings/apply", { method: "POST", body: { ...dbVals(), password: pw.value, copy_data: copy.checked } }); msg(dbOut, "Switched to " + r.target + (r.copied ? " (data copied)" : r.seeded ? " (new empty database, superadmin recreated)" : "")); setTimeout(systemSettings, 1200); }) }, "Save & Apply")), dbOut),
+      $("div", { class: "card" }, $("h3", {}, "Other system variables"), $("p", { class: "mut" }, "Stored in system.db and applied live - no restart needed."), other.map((k) => { const v = S2[k]; g[k] = $("input", { value: v.value != null ? v.value : "", placeholder: v.set ? "(stored)" : "", disabled: v.locked }); return field(k + (v.locked ? " (locked by env)" : ""), g[k]); }),
+        $("div", { style: "margin-top:10px" }, $("button", { onclick: () => guard(out, async () => { await api("/admin/system-settings", { method: "PUT", body: { settings: Object.fromEntries(Object.entries(g).filter(([, v]) => !v.disabled).map(([k, v]) => [k, v.value])) } }); msg(out, "Saved"); }) }, "Save"), " ", $("button", { class: "danger", onclick: () => guard(out, async () => { if (confirm("Rotating the JWT secret logs everyone out.")) { await api("/admin/system-settings/rotate-jwt", { method: "POST" }); logout(); } }) }, "Rotate JWT secret")), out),
       $("div", { class: "card" }, $("h3", {}, "Migrations"), $("pre", {}, JSON.stringify(d.migrations, null, 2)))]);
   }
   async function auditLog() {

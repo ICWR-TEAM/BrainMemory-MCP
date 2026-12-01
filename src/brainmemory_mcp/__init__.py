@@ -26,6 +26,10 @@ Since v0.10.0 expanded to **15 tools** with 3 new capabilities:
 - ``restore_memories`` : soft delete trash, version history & rollback
 - ``transfer_memories`` : inline upload/download, file migration & database backup
 
+Since v0.15.0 the application database (users, spaces, tokens, settings, audit)
+can run on SQLite, PostgreSQL or MySQL, switched live from the dashboard
+(``pip install 'brainmemory-mcp[postgres]'`` / ``[mysql]``).
+
 Since v0.14.0 web mode ships a **dashboard** (``/``, hash routes ``/#/...``),
 JWT login, two roles (superadmin/user), isolated **memory spaces**, dashboard-issued
 API tokens for ``/sse`` (``--key`` removed), optional e-mail 2FA and auto-migrating
@@ -71,7 +75,7 @@ to serve over HTTP + SSE. Memory is persisted locally under
 
 from __future__ import annotations
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 from .memory import (
     Memory,

@@ -27,7 +27,6 @@ from .appdb import (
     SITE_SECRETS,
     SYSTEM_DEFAULTS,
     AppDB,
-    migration_status,
     new_id,
     utcnow,
 )
@@ -48,7 +47,7 @@ from .spaces import SpaceManager
 STATIC_DIR = Path(__file__).parent / "dashboard_static"
 COOKIE = "bm_refresh"
 OTP_TTL = 600
-SUPPORTED_ENGINES = {"sqlite"}
+SUPPORTED_ENGINES = {"sqlite", "postgresql", "mysql"}
 
 
 class ApiError(Exception):
@@ -360,7 +359,7 @@ class ApiRoutes:
         ip = _ip(request)
         if not self.d.limiter.hit(f"login:{ip}", 30, 300):
             raise ApiError("too many login attempts", 429)
-        u = self.db.one("SELECT * FROM users WHERE username=?", (username,))
+        u = self.db.one("SELECT * FROM users WHERE username=? COLLATE NOCASE", (username,))
         if u and u["locked_until"] > time.time():
             raise ApiError("account temporarily locked; try again later", 429)
         if not u or not u["is_active"] or not verify_password(password, u["password_hash"]):
@@ -498,7 +497,7 @@ class ApiRoutes:
             raise ApiError("username must be 3-32 chars: letters, digits, _ . -")
 
     def _ensure_username_free(self, username: str, own_id: str = "") -> None:
-        row = self.db.one("SELECT id FROM users WHERE username=?", (username,))
+        row = self.db.one("SELECT id FROM users WHERE username=? COLLATE NOCASE", (username,))
         if row and row["id"] != own_id:
             raise ApiError("username already taken", 409)
 
@@ -672,7 +671,7 @@ class ApiRoutes:
     async def add_member(self, request, user, body):
         space = self.d._space_or_404(request.path_params["sid"])
         self.d._owner(space, user)
-        target = self.db.one("SELECT * FROM users WHERE username=?", (str(body.get("username", "")).strip(),))
+        target = self.db.one("SELECT * FROM users WHERE username=? COLLATE NOCASE", (str(body.get("username", "")).strip(),))
         if not target or not target["is_active"]:
             raise ApiError("user not found", 404)
         self.db.execute(
@@ -979,7 +978,8 @@ class ApiRoutes:
             raise ApiError("the superadmin cannot be deleted")
         for s in self.db.query("SELECT id FROM spaces WHERE owner_id=?", (target["id"],)):
             self.db.execute("UPDATE spaces SET owner_id=? WHERE id=?", (user["id"], s["id"]))
-            self.db.execute("INSERT OR REPLACE INTO space_members VALUES(?,?,?)", (s["id"], user["id"], "owner"))
+            self.db.execute("DELETE FROM space_members WHERE space_id=? AND user_id=?", (s["id"], user["id"]))
+            self.db.execute("INSERT INTO space_members VALUES(?,?,?)", (s["id"], user["id"], "owner"))
         self.db.execute("DELETE FROM users WHERE id=?", (target["id"],))
         self.db.audit(user["username"], "user_delete", target["username"], _ip(request))
         return _json({"status": "ok"})
@@ -1022,27 +1022,58 @@ class ApiRoutes:
             {
                 "settings": self.db.system.public_view(),
                 "supported_engines": sorted(SUPPORTED_ENGINES),
-                "migrations": migration_status(self.db.data_dir),
+                "migrations": self.db.migration_info(),
                 "data_dir": str(self.db.data_dir),
             }
         )
 
     @route("/admin/system-settings", ["PUT"], admin=True)
     async def system_put(self, request, user, body):
+        """Non-database system settings. Database settings go through /apply."""
         incoming = body.get("settings", body)
-        engine = incoming.get("db_engine")
-        if engine and engine not in SUPPORTED_ENGINES:
-            raise ApiError(f"engine {engine!r} is not available yet (supported: {', '.join(sorted(SUPPORTED_ENGINES))})")
         for key, value in incoming.items():
-            if key not in SYSTEM_DEFAULTS or key == "jwt_secret":
-                continue
-            if key in {"db_password"} and not value:
+            if key not in SYSTEM_DEFAULTS or key == "jwt_secret" or key.startswith("db_"):
                 continue
             if self.db.system.is_locked(key):
                 continue
             self.db.system.set(key, str(value), user["username"])
         self.db.audit(user["username"], "system_settings", ip=_ip(request))
         return _json({"settings": self.db.system.public_view()})
+
+    def _db_overrides(self, body: dict[str, Any]) -> dict[str, str]:
+        incoming = body.get("settings", {})
+        over = {k: str(v) for k, v in incoming.items() if k.startswith("db_")}
+        if not over.get("db_password"):
+            over.pop("db_password", None)  # blank = keep the stored password
+        engine = over.get("db_engine") or self.db.system.get("db_engine")
+        if engine not in SUPPORTED_ENGINES:
+            raise ApiError(f"unknown engine {engine!r}; use one of: {', '.join(sorted(SUPPORTED_ENGINES))}")
+        return over
+
+    @route("/admin/system-settings/test", ["POST"], admin=True)
+    async def system_test(self, request, user, body):
+        over = self._db_overrides(body)
+        try:
+            info = await asyncio.to_thread(self.db.test_connection, over)
+        except Exception as exc:  # driver / network / auth errors are shown to the admin
+            raise ApiError(f"connection failed: {exc}", 400) from exc
+        return _json({"status": "ok", **info})
+
+    @route("/admin/system-settings/apply", ["POST"], admin=True)
+    async def system_apply(self, request, user, body):
+        if not verify_password(str(body.get("password", "")), user["password_hash"]):
+            raise ApiError("your password is incorrect", 403)
+        over = self._db_overrides(body)
+        try:
+            summary = await asyncio.to_thread(self.db.switch_backend, over, bool(body.get("copy_data")))
+        except Exception as exc:  # old database keeps serving; nothing was swapped
+            raise ApiError(f"switch failed, still using the previous database: {exc}", 400) from exc
+        for key, value in over.items():
+            if not self.db.system.is_locked(key):
+                self.db.system.set(key, value, user["username"])
+        self.db.audit(user["username"], "database_switch", summary["target"], _ip(request),
+                      "copied" if summary["copied"] else "seeded" if summary["seeded"] else "existing")
+        return _json({"status": "ok", **summary})
 
     @route("/admin/system-settings/rotate-jwt", ["POST"], admin=True)
     async def rotate_jwt(self, request, user, body):
