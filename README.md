@@ -300,7 +300,12 @@ Polished black (`#000`) & white UI that is fully responsive, with a show/hide si
   **server** (`GET /api/spaces/{id}/graph`): full-text search (optionally with related memories), categories,
   tags, minimum importance, relation, *focus on a memory + N hops*, hide unconnected, and a node limit.
   Export as PNG or standalone 3D HTML.
-- **Access** – API tokens (shown once, only a hash is stored), per-space read/write.
+- **Access** – API tokens with per-space read/write. The key is shown once at creation and can be
+  **revealed again later** (account password required, audited, auto-hides after 30 s) unless the
+  `allow_token_reveal` system setting is off. Ready-to-paste Claude Desktop / Cursor snippets are
+  included. Tokens can be **revoked** (kept for the audit trail) or **deleted permanently**, and a
+  *Clean up* button removes every revoked/expired token at once. Only the SHA-256 hash authenticates
+  `/sse`; the revealable copy is encrypted with the instance key.
 - **Superadmin** – User Management, Site Settings (registration on/off — default
   **disabled**; optional e-mail 2FA over SMTP — default **disabled**), System Settings
   (live settings in `system.db`, migrations), Audit Log.
@@ -315,7 +320,8 @@ Polished black (`#000`) & white UI that is fully responsive, with a show/hide si
 | ![Mobile](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/11-mobile.png) | ![Mobile menu](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/12-mobile-menu.png) |
 | ![3D graph](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/13-graph-3d.png) | ![3D graph selected](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/14-graph-3d-selected.png) |
 | ![3D graph focus](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/15-graph-3d-focus.png) | ![3D graph mobile](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/16-graph-3d-mobile.png) |
-| ![System settings: PostgreSQL](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/17-system-settings-postgresql.png) | |
+| ![System settings: PostgreSQL](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/17-system-settings-postgresql.png) | ![Reveal an API token](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/18-token-reveal.png) |
+| ![System settings (reveal + export cap)](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/19-system-settings-v018.png) | ![Access on mobile](https://raw.githubusercontent.com/ICWR-TEAM/BrainMemory-MCP/main/docs/screenshots/20-access-mobile.png) |
 
 Databases are created and migrated automatically on first start. Use HTTPS through a
 reverse proxy when exposing the server.

@@ -4,7 +4,7 @@
 
 Project Start Date: 2026-07-21
 Last Update Project: 2026-12-01
-Project Phase: MVP + published — graph-backed dual-transport server with dashboard on PyPI (v0.17.0)
+Project Phase: MVP + published — graph-backed dual-transport server with dashboard on PyPI (v0.18.1)
 Project Status: Active — installable Python MCP server (stdio default + SSE --web); web mode = dashboard + JWT login + 2 roles (superadmin/user) + isolated memory spaces + dashboard-issued API tokens for `/sse` (`--key`/`BRAINMEMORY_KEY` REMOVED in v0.14.0); stdio = local superadmin bypass; auto-migrating `app.db`/`system.db`; Docker Compose; memory is a SQLite knowledge graph with FTS5/BM25 + graph-augmented search; 15-tool surface with full CRUD over memories/details/links, soft-delete safety net (trash/history/rollback), standalone 3D graph visualization HTML export with one absolute output file path, and transport-safe inline migration download/upload with keyset `limit`/`cursor`/`scope` pagination for large active graphs and exact trash snapshots, plus optional server-local files over stdio and HTTP/SSE.
 
 ---
@@ -71,6 +71,10 @@ Scope (initial intent):
 > Status update (2026-08-28): Release v0.11.7 adds keyset pagination to `transfer_memories(op="export")` — `scope` (`all`/`memories`/`links`), `limit`, `cursor` — plus `has_more`/`next_cursor`, so a very large memory graph can be migrated between two independent servers (e.g. local stdio <-> remote HTTP/SSE, no shared filesystem) in bounded-size pages instead of one giant inline payload. New `(created_at, id)` indexes keep each page O(limit). `import_data` needed no changes — it already tolerates partial payloads and skips links with missing endpoints, which is exactly what makes the "page all memories, then page all links" migration flow safe. `scope="all"` without `limit` is unchanged (full one-shot export/import, same as pre-0.11.7).
 > Status update (2026-08-28): Release v0.11.8 fixes a real bug found while live-testing a local(stdio)->online(HTTP) migration with real production data: the v0.11.7 `next_cursor` embedded a raw `\x1f` control byte, which round-tripped unreliably through hand/tool-call relaying. Cursor is now base64url-encoded plain ASCII text. Also confirmed empirically during that test: a 100-row page can still exceed a calling agent's tool-result size limit when memories contain large content (e.g. full book-text sections) — callers migrating such graphs should pick a smaller `limit` (start around 15-25) rather than assuming row-count alone bounds payload size.
 > Status update (2026-08-28): Release v0.11.9 extends `transfer_memories` pagination to soft-deleted memories: new `scope="trash"` on `op="export"` (paired with `store.export_trash`/`store.import_trash`) exports/imports exact `memory_trash` snapshots (id, `deleted_at`, embedded memory/details/links) with the same keyset `limit`/`cursor` mechanics as `scope="memories"`/`scope="links"`, keyed on `(deleted_at, id)` with a new `idx_trash_deleted_id` index. `op="import"` auto-routes to trash import when the payload carries a `"trash"` key. Closes the gap where a full local<->online migration previously could not carry over what was currently in the trash.
+> Status update (2026-12-01, token lifecycle/security): Release v0.18.0. (1) **Revealable API tokens**: `api_tokens` keeps the SHA-256 hash that authenticates `/sse` *and* an encrypted copy (`token_enc`, `token_last4`, `regenerated_at`; migration 3, idempotent on PostgreSQL/MySQL because `server_ddl()` already creates the columns). `POST /api/tokens/{id}/reveal` needs the account password, is rate limited per user+IP and audited, auto-hides after 30 s in the UI, and returns ready-to-paste `snippets` (`sse_url`, `claude_desktop`, `cursor`). `POST /api/tokens/{id}/regenerate` keeps name + space grants, refuses revoked tokens and gives an expired token a fresh window. (2) **DELETE is now permanent** (`DELETE /api/tokens/{id}`); revoke moved to `POST /api/tokens/{id}/revoke`; `POST /api/tokens/cleanup` drops every revoked/expired token. Secrets are owner-only: a superadmin can rename/revoke/delete another user's token but cannot reveal or regenerate it. (3) **Kill-switch**: `allow_token_reveal` (default true) *purges* stored ciphertext when turned off, so the documented 'only the hash is kept' is real; `export_max_mb` (default 100) makes export/import answer 413. (4) **Login lockout per (IP, username)** via a limiter key instead of a global `users.locked_until` column, plus `proxy_headers`/`BRAINMEMORY_TRUSTED_PROXIES` so per-IP limits stay correct behind a reverse proxy; `max_login_failures` is honoured. (5) **Settings that do something**: `cors_origins` enforced by a per-request `LiveCORSMiddleware`, `log_level` applied to the running logger, both without restart. (6) Dashboard: editable memory category/tags/importance, memory-picker for links (no raw ids), link content previews, trash purge/empty, history rollback, common-password blocklist on top of the 8-char minimum. Fixed a stored XSS in the downloadable 3D graph template (`innerHTML`). 86 tests pass against SQLite, PostgreSQL 16 and MySQL 8.4.
+
+> Status update (2026-12-01, tokens/security): Release v0.18.0 (see ADL 017). Tokens are stored twice: the SHA-256 hash that authenticates `/sse`, plus an encrypted copy (`token_enc`, migration 3) used only by `POST /api/tokens/{id}/reveal` (account password, rate limited per user+IP, audited, auto-hides after 30 s, returns ready-to-paste `sse_url`/`claude_desktop`/`cursor` snippets). `regenerate` keeps name + grants, refuses revoked tokens and re-arms an expired one; `DELETE /api/tokens/{id}` is now **permanent** (revoke moved to `POST .../revoke`); `POST /api/tokens/cleanup` drops revoked/expired. Secrets are owner-only (superadmin can revoke/delete another user's token but not reveal/regenerate it). `allow_token_reveal` (default true) **purges** ciphertext when off; `export_max_mb` (100) returns 413. Login lockout is per `(IP, username)` limiter key instead of a global `users.locked_until` column, with `proxy_headers`/`BRAINMEMORY_TRUSTED_PROXIES` for reverse proxies. `cors_origins` is enforced by `LiveCORSMiddleware` and `log_level` is applied live. Dashboard: editable memory category/tags/importance, memory picker for links, link content previews, trash purge/empty, history rollback, common-password blocklist. Fixed stored XSS in the 3D graph template. v0.18.1 is docs-only: the 0.18.0 upload predated the README edit, so its PyPI page still described hash-only tokens.
+
 > Status update (2026-12-01, lists/forms/portability): Release v0.17.0. (1) **Labels everywhere**: every input has a visible label (+hint) via `lf()`; an automated audit (every route) finds no unlabeled control. (2) **Server-side pagination + filters on every list**: `GET /spaces/{id}/memories` (q, category, tags, min_importance, sort, facets), `/spaces/{id}/trash`, `/spaces/{id}/members`, `/spaces`, `/tokens`, `/admin/users`, `/admin/audit` (q, action, actor, since, until, facets), `/auth/sessions` - all return `{items, total, limit, offset}`; new `MemoryStore.query_memories/facets/trash_page` (SQL, portable LIKE ... ESCAPE '!'); generic `listView()` component (filters, sort, pager, page-size). (3) **Conditional forms**: System Settings shows only the fields of the chosen DB engine; SMTP form only when email 2FA is enabled; Migrations moved to the bottom as a status table with a 'Run pending migrations' button (`POST /admin/system-settings/migrate`, `AppDB.migration_info()` now has `pending`). (4) **Engine-neutral JSON export/import** (`portability.py`; `POST /admin/export`, `POST /admin/import` with skip/overwrite + dry_run; per-space `POST /spaces/{id}/import`); verified SQLite -> PostgreSQL 16 and MySQL 8.4. (5) Password policy: only min length 8 (no upper-case/digit). (6) Extras: show/hide password, `/` focuses search, token expiry badges, copy buttons, per-route page titles, empty states, searchable token space picker.
 
 Recommendations not implemented yet: rate-limit export/import and cap payload size; scheduled automatic backups (cron-like) to a folder; per-user API token usage stats; webhook/email alerts for failed logins; SSO (OIDC) login; optional TOTP app 2FA; read-only role for space members; memory import from Markdown/CSV; per-space quotas; Prometheus /metrics; i18n (Indonesian UI); keyboard-accessible tables and focus management audit.
@@ -111,6 +115,42 @@ Recommendations not implemented yet: rate-limit export/import and cap payload si
   config that lives outside the git working tree (e.g. `~/.pypirc` for PyPI).
 
 ## Architecture Decision Log (ADL)
+
+### ADL 017 — Revealable API tokens, per-(IP,user) lockout and honest kill-switches (2026-12-01)
+
+**Context:** v0.17.0 tokens were hash-only, so a user who closed the "shown once" card could
+never recover the key — the only remedy was revoke+recreate, which invalidated every client
+config. The login lockout was a global `users.locked_until` column: any stranger could lock
+the single superadmin out. Two settings (`cors_origins`, `log_level`) were stored but never
+read, and the export/import path had no size cap.
+
+**Decisions:**
+- *Two copies of every token.* `token_hash` (SHA-256) still authenticates `/sse`; `token_enc`
+  holds an encrypted copy for `reveal`. The ciphertext is only ever decrypted inside
+  `reveal_token`; `_token_view()` returns a fixed field set so no list/detail/revoke/update
+  response can leak it. Trade-off documented in the UI: if the DB *and* `secret.key` leak
+  together, tokens are readable — that is why `allow_token_reveal` exists as a kill-switch
+  that **purges** the ciphertext (not just hides the button).
+- *Secrets are owner-only.* `_own_token(owner_only=True)` is used by reveal and regenerate, so
+  a superadmin can clean up after a user (rename/revoke/delete) without being able to
+  impersonate them.
+- *Lockout is a limiter key, not a column.* `lock:{ip}:{username}` with 5 tries / 300 s, and
+  `proxy_headers` + `BRAINMEMORY_TRUSTED_PROXIES` so the key is the real client IP behind a
+  reverse proxy. `users.locked_until` is kept for display but never gates login.
+- *Settings must do something.* `cors_origins` is enforced by a per-request `LiveCORSMiddleware`
+  and `log_level` is applied to the running logger — both without a restart. `export_max_mb`
+  is enforced on the export/import endpoints.
+- *Regenerate is honest.* Revoked tokens are refused; an expired token gets a fresh expiry
+  window rather than a key that is born dead.
+- *Migration 3 is idempotent on server engines* (`ADD COLUMN IF NOT EXISTS` on PostgreSQL, an
+  `information_schema`-guarded `PREPARE` on MySQL) because `server_ddl()` already creates the
+  columns on a fresh database.
+
+**Consequences:**
+- Backups (instance JSON export and the DB-switch copy) now include the reveal columns, so
+  restored tokens stay revealable. `token_enc` is instance-bound: another instance can
+  authenticate the token but must regenerate it to reveal.
+- No new dependencies; encryption reuses the existing `secret.key` helper.
 
 ### ADL 016 — Server-side lists, portable JSON backup and conditional settings forms (2026-12-01)
 
